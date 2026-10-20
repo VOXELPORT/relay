@@ -277,6 +277,7 @@ function renderKPIs() {
   const today = web?.days?.[web.today] || { views: 0, visitors: 0 };
   const gh = dl.github?.total;
   const store = dl.store?.total_90d;
+  const modDl = dl.mod?.total;
   const na = ov.relay_na, nt = na?.totals || {}, nsys = ov.na_system || {};
   // With two regions: totals across both, split underneath.
   const both = (k) => (r ? t[k] || 0 : 0) + (na ? nt[k] || 0 : 0);
@@ -294,6 +295,7 @@ function renderKPIs() {
   tiles.push(
     kpi('Website visitors now', web ? fmtNum(web.live) : '—', web ? `${fmtNum(today.visitors)} today · ${fmtNum(today.views)} page loads` : 'Stats not reachable'),
     kpi('App downloads', gh != null ? fmtNum(gh + (store || 0)) : '—', `GitHub ${gh != null ? fmtNum(gh) : '—'} · Store ${dl.store_configured ? (store != null ? fmtNum(store) + ' (90d)' : '…') : 'not linked'}`),
+    kpi('Mod downloads', modDl != null ? fmtNum(modDl) : '—', dl.mod_err ? 'GitHub: ' + dl.mod_err : 'Fabric mod, GitHub, all time'),
     kpi('Machine', `${(sys.cpu || 0).toFixed(0)}% CPU`, `RAM ${fmtBytes(sys.mem_used)} / ${fmtBytes(sys.mem_total)}${sys.temp_c ? ` · ${sys.temp_c.toFixed(0)}°C` : ''}`),
   );
   if (naOn()) {
@@ -389,16 +391,23 @@ function renderWeb() {
 
 function renderDownloads() {
   const dl = ov.downloads || {}, el = $('#downloads');
-  const gh = dl.github;
+  const gh = dl.github, mod = dl.mod;
   let html = '';
-  html += `<div class="stat-row" style="grid-template-columns:repeat(2,minmax(0,1fr))">
-    <div class="stat"><div class="v">${gh ? fmtNum(gh.total) : '—'}</div><div class="l">GitHub downloads, all time</div></div>
+  html += `<div class="stat-row" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+    <div class="stat"><div class="v">${gh ? fmtNum(gh.total) : '—'}</div><div class="l">App, GitHub, all time</div></div>
+    <div class="stat"><div class="v">${mod ? fmtNum(mod.total) : '—'}</div><div class="l">Fabric mod, GitHub, all time</div></div>
     <div class="stat"><div class="v">${dl.store?.total_90d != null ? fmtNum(dl.store.total_90d) : '—'}</div><div class="l">Microsoft Store, 90 days</div></div>
   </div>`;
   if (dl.github_err) html += `<div class="muted">GitHub: ${esc(dl.github_err)}</div>`;
   if (gh?.releases?.length) {
     html += `<div class="table-wrap"><table class="table"><thead><tr><th>Release</th><th>Published</th><th class="r">Downloads</th></tr></thead><tbody>${
       gh.releases.slice(0, 5).map((r) => `<tr><td><b>${esc(r.tag)}</b><div class="muted">${r.assets.map((a) => `${esc(a.name)} ${fmtNum(a.count)}`).join(' · ')}</div></td><td>${esc(new Date(r.published).toLocaleDateString())}</td><td class="r">${fmtNum(r.count)}</td></tr>`).join('')
+    }</tbody></table></div>`;
+  }
+  if (dl.mod_err) html += `<div class="muted">Mod: ${esc(dl.mod_err)}</div>`;
+  if (mod?.releases?.length) {
+    html += `<div class="table-wrap"><table class="table"><thead><tr><th>Fabric mod release</th><th>Published</th><th class="r">Downloads</th></tr></thead><tbody>${
+      mod.releases.slice(0, 5).map((r) => `<tr><td><b>${esc(r.tag)}</b><div class="muted">${r.assets.map((a) => `${esc(a.name)} ${fmtNum(a.count)}`).join(' · ')}</div></td><td>${esc(new Date(r.published).toLocaleDateString())}</td><td class="r">${fmtNum(r.count)}</td></tr>`).join('')
     }</tbody></table></div>`;
   }
   if (dl.store_configured) {

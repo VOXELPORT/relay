@@ -48,6 +48,7 @@ func main() {
 	webAPI := flag.String("web", "http://127.0.0.1:2529", "website stats API")
 	iface := flag.String("iface", "", "network interface to chart (default: the busiest physical one)")
 	repo := flag.String("github-repo", "VOXELPORT/VoxelPort-App", "GitHub repo whose release downloads are counted")
+	modRepo := flag.String("github-mod-repo", "VOXELPORT/VoxelPort", "GitHub repo of the Fabric mod, whose release downloads are counted too (empty to skip)")
 	storeApp := flag.String("store-app", "9NGRX9CFNBD6", "Microsoft Store app ID")
 	dataDir := flag.String("data-dir", "/var/lib/voxelport-admin", "where every sample, session, event and download count is kept")
 	tz := flag.String("tz", "Asia/Kolkata", "time zone that saved days are cut in")
@@ -90,6 +91,7 @@ func main() {
 	sys := newSampler(*iface, up, st)
 	go sys.run()
 	dl := newDownloads(st, *repo, *storeApp, os.Getenv("STORE_TENANT_ID"), os.Getenv("STORE_CLIENT_ID"), os.Getenv("STORE_CLIENT_SECRET"))
+	dl.modRepo = *modRepo
 	go dl.run()
 
 	auth := newAuth(password)

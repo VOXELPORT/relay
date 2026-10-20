@@ -106,6 +106,15 @@ func exportData(w http.ResponseWriter, r *http.Request, st *store, up *upstreams
 					rows = append(rows, []string{cell(m["day"]), cell(rm["tag"]), cell(am["name"]), cell(am["count"])})
 				}
 			}
+			modRels, _ := m["mod_releases"].([]any)
+			for _, rel := range modRels {
+				rm, _ := rel.(map[string]any)
+				assets, _ := rm["assets"].([]any)
+				for _, a := range assets {
+					am, _ := a.(map[string]any)
+					rows = append(rows, []string{cell(m["day"]), "mod " + cell(rm["tag"]), cell(am["name"]), cell(am["count"])})
+				}
+			}
 			if sd, ok := m["store_days"].(map[string]any); ok {
 				for day, n := range sd {
 					rows = append(rows, []string{day, "microsoft-store", "installs that day", cell(n)})
