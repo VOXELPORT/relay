@@ -258,10 +258,10 @@ func TestClearingANoticeTellsHostsAndStopsTellingNewOnes(t *testing.T) {
 func TestUnsafeNoticesAreRefused(t *testing.T) {
 	_, r := newTestServerWithConfig(testConfig())
 	for name, msg := range map[string]string{
-		"empty":        "   ",
-		"too long":     strings.Repeat("a", maxNoticeLen+1),
-		"line break":   "first line\nsecond line",
-		"control char": "bell\x07here",
+		"empty":            "   ",
+		"only line breaks": "\n\n\t ",
+		"too long":         strings.Repeat("a", maxNoticeLen+1),
+		"control char":     "bell\x07here",
 	} {
 		if _, err := r.setNotice(msg, 5); err == nil {
 			t.Errorf("%s: the notice was accepted", name)
@@ -277,6 +277,14 @@ func TestUnsafeNoticesAreRefused(t *testing.T) {
 	}
 	if _, err := r.setNotice("Café is closed, 再见", 0); err != nil {
 		t.Fatalf("ordinary non-English text was refused: %v", err)
+	}
+	// A multi-line message (e.g. pasted from Discord) is accepted and flattened to
+	// one line, since an in-game announcement is a single chat line.
+	if _, err := r.setNotice("first line\nsecond line\twith tab", 5); err != nil {
+		t.Fatalf("multi-line message was refused: %v", err)
+	}
+	if msg, _, ok := r.activeNotice(); !ok || msg != "first line second line with tab" {
+		t.Fatalf("multi-line message not flattened to one line: %q (ok=%v)", msg, ok)
 	}
 }
 

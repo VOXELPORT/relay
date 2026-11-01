@@ -24,11 +24,11 @@ import (
 
 // Msg is the single wire envelope exchanged with a host client (mod or app).
 //
-// Client -> relay: register{token, client?, blocked_ips[], udp}, data{conn, data}, close{conn}, ping,
+// Client -> relay: register{token, client?, blocked_ips[], udp, bedrock?}, data{conn, data}, close{conn}, ping,
 // udp{conn, data}, udp_close{conn}, claim_name{name}, release_name, listing{listing?},
 // direct{port} (Direct mode: players connect straight to the host's own IP and port, port 0 turns it off).
 //
-// Relay -> client: port{port} | error{message}, connect{conn, ip}, data{conn, data}, close{conn}, pong,
+// Relay -> client: port{port, bedrock_port?} | error{message}, connect{conn, ip, bedrock?}, data{conn, data}, close{conn}, pong,
 // udp{conn, ip?, data}, udp_close{conn}, udp_error{message}, name{name, address},
 // name_error{message}, listing_error{message}, notice{message, seconds} (an announcement from the
 // operator, such as "relay restarting in 10 minutes"; an empty message clears it),
@@ -44,18 +44,24 @@ import (
 // sends udp/claim_name/listing and never receives udp, name or listing frames
 // unless it asked, so existing mod/app versions keep working unchanged.
 type Msg struct {
-	Type       string   `json:"type"`
-	Token      string   `json:"token,omitempty"`
-	BlockedIPs []string `json:"blocked_ips,omitempty"`
-	Port       int      `json:"port,omitempty"`
-	Conn       string   `json:"conn,omitempty"`
-	IP         string   `json:"ip,omitempty"`
-	Data       string   `json:"data,omitempty"`
-	Message    string   `json:"message,omitempty"`
-	UDP        bool     `json:"udp,omitempty"`
-	Name       string   `json:"name,omitempty"`
-	Address    string   `json:"address,omitempty"`
-	Listing    *Listing `json:"listing,omitempty"`
+	Type        string   `json:"type"`
+	Token       string   `json:"token,omitempty"`
+	BlockedIPs  []string `json:"blocked_ips,omitempty"`
+	Port        int      `json:"port,omitempty"`
+	Conn        string   `json:"conn,omitempty"`
+	IP          string   `json:"ip,omitempty"`
+	Data        string   `json:"data,omitempty"`
+	Message     string   `json:"message,omitempty"`
+	UDP         bool     `json:"udp,omitempty"`
+	Bedrock     bool     `json:"bedrock,omitempty"` // opt in at registration; marks Bedrock TCP signaling connects
+	BedrockPort int      `json:"bedrock_port,omitempty"`
+	Voice       bool     `json:"voice,omitempty"`
+	VoiceAuto   bool     `json:"voice_auto,omitempty"`
+	Rank        string   `json:"rank,omitempty"`
+	VoicePort   int      `json:"voice_port,omitempty"`
+	Name        string   `json:"name,omitempty"`
+	Address     string   `json:"address,omitempty"`
+	Listing     *Listing `json:"listing,omitempty"`
 	// Client names the app and version that opened the tunnel ("desktop/1.7.0",
 	// "android/10"). It is optional, only goes into the relay's own log so a support
 	// question can be answered from facts, and is never trusted for anything else.
@@ -157,8 +163,9 @@ const (
 // the host's WebSocket read loop (which is what dispatches host->player
 // writes for every player of that tunnel). See enqueue.
 type playerConn struct {
-	conn   net.Conn
-	outbox chan []byte
+	conn    net.Conn
+	outbox  chan []byte
+	bedrock bool // signaling stream: shares admission/backpressure, excluded from game-player counts
 	// done is closed exactly once (via closeOnce) to signal the writer loop
 	// to stop. It is never closed together with outbox — see enqueue for why
 	// outbox itself is never closed (avoids a send-on-closed-channel panic
@@ -273,13 +280,15 @@ func cleanClientName(s string) string {
 
 // client is one connected host (a single tunnel) with its own public port.
 type client struct {
-	id         string // sha256(token) hex — stable identity for a token
-	sourceIP   string // IP the registration was attributed to, for tunnel-per-IP accounting
-	ws         *websocket.Conn
-	writeMu    sync.Mutex // serialise WS writes to this client
-	publicPort int
-	ln         net.Listener
-	rel        *relay // back-reference so send() can self-terminate on a broken control channel
+	id          string // sha256(token) hex — stable identity for a token
+	sourceIP    string // IP the registration was attributed to, for tunnel-per-IP accounting
+	ws          *websocket.Conn
+	writeMu     sync.Mutex // serialise WS writes to this client
+	publicPort  int
+	ln          net.Listener
+	bedrockLn   net.Listener // separate TCP signaling listener, only for an opted-in host
+	bedrockPort int          // TCP and UDP share this separate permanent endpoint
+	rel         *relay       // back-reference so send() can self-terminate on a broken control channel
 
 	mu        sync.Mutex
 	players   map[string]*playerConn
@@ -292,8 +301,10 @@ type client struct {
 	directAsks []time.Time        // when the host last asked for Direct mode (guarded by mu), to rate-limit it
 	closed     chan struct{}      // closed when the tunnel is torn down
 
-	udp *udpState // non-nil when the host asked for Bedrock (UDP) forwarding
-	bin bool      // protocol v2: payloads travel as binary frames (set before the tunnel is published, never changed)
+	udp       *udpState // legacy Java-port UDP, or the opted-in separate Bedrock endpoint
+	voice     *udpState // separate UDP endpoint for Supporter Plus voice chat
+	voicePort int
+	bin       bool // protocol v2: payloads travel as binary frames (set before the tunnel is published, never changed)
 
 	badFrameAt atomic.Int64 // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
 	listing    *Listing     // public server-list entry, nil unless the host opted in (guarded by mu)
@@ -346,6 +357,7 @@ type relay struct {
 	mu        sync.Mutex
 	clients   map[string]*client        // clientID -> live client
 	portByID  map[string]stickyPortInfo // clientID -> last assigned port + when it was last used
+	ports     *portStore                // durable permanent ownership; guarded by regSerialize
 	usedPort  map[int]bool              // reserved/in-use public ports
 	ipTunnels map[string]int            // limitKey(source IP) -> count of currently-active tunnels
 
@@ -393,6 +405,7 @@ type relay struct {
 	// supporters lists hosts the operator has thanked (badge, pinned in the list,
 	// address kept); nil-safe, so it simply matches nobody when unset.
 	supporters *supporterList
+	ranks      *rankStore
 
 	// Operator API (admin.go): bans, and lifetime totals that survive
 	// tunnels closing. banned is nil unless the API runs with -data-dir.
@@ -432,7 +445,17 @@ const (
 // cleanNotice checks an announcement: plain text of a sensible length, no control characters, so
 // it is safe to show in an app and to repeat in Minecraft chat.
 func cleanNotice(message string) (string, error) {
-	message = strings.TrimSpace(message)
+	// Line breaks and tabs are turned into spaces: an in-game announcement is a
+	// single chat line, and an operator pasting a multi-line message (from Discord,
+	// say) should just work rather than be rejected. Runs of whitespace collapse
+	// to one space. Any other control character is still refused.
+	message = strings.Map(func(ch rune) rune {
+		if ch == '\n' || ch == '\r' || ch == '\t' {
+			return ' '
+		}
+		return ch
+	}, message)
+	message = strings.Join(strings.Fields(message), " ")
 	if message == "" {
 		return "", errors.New("the message is empty")
 	}
@@ -441,7 +464,7 @@ func cleanNotice(message string) (string, error) {
 	}
 	for _, ch := range message {
 		if ch < 0x20 || ch == 0x7f {
-			return "", errors.New("the message has a control character or line break in it")
+			return "", errors.New("the message has a control character in it")
 		}
 	}
 	return message, nil
@@ -576,6 +599,8 @@ type relayConfig struct {
 	PublicHost string
 	Hidden     *hiddenList
 	Supporters *supporterList
+	Ports      *portStore
+	Ranks      *rankStore
 
 	// Capacity rules for custom addresses (zero = the default in names.go).
 	NamePortGrace           time.Duration // how long an absent host keeps its name's port
@@ -609,6 +634,8 @@ func newRelay(cfg relayConfig) *relay {
 	r := &relay{
 		clients:                make(map[string]*client),
 		portByID:               make(map[string]stickyPortInfo),
+		ports:                  cfg.Ports,
+		ranks:                  cfg.Ranks,
 		usedPort:               make(map[int]bool),
 		ipTunnels:              make(map[string]int),
 		minPort:                cfg.MinPort,
@@ -641,7 +668,7 @@ func newRelay(cfg relayConfig) *relay {
 			Grace:               cfg.NamePortGrace,
 			MaxReservedFraction: cfg.MaxReservedPortFraction,
 			PoolSize:            cfg.MaxPort - cfg.MinPort + 1 - countIn(cfg.ReservedPorts, cfg.MinPort, cfg.MaxPort),
-			Keep:                r.supporters.has,
+			Keep:                r.hasSupporter,
 			ClaimsPerIPDay:      cfg.NameClaimsPerIPDay,
 			ClaimsPerIPDay6:     cfg.NameClaimsPerIPDay6,
 			SupportersOnly:      cfg.NamesSupportersOnly,
@@ -692,7 +719,18 @@ func newID() (string, error) {
 // port, and binds a TCP listener on it. The port is reserved atomically.
 // Callers must already hold r.regSerialize.
 func (r *relay) reservePort(clientID string) (net.Listener, int, error) {
+	// An owned port is never reassigned, even while its owner is offline.
+	// If it cannot be bound, fail rather than silently change the address.
+	owned := 0
+	if r.ports != nil {
+		owned = r.ports.byID[clientID]
+	}
 	tryBind := func(port int) (net.Listener, bool) {
+		if r.ports != nil {
+			if owner := r.ports.byPort[port]; owner != "" && owner != clientID {
+				return nil, false
+			}
+		}
 		// Ports other programs on this machine use are never handed out.
 		if r.reserved[port] {
 			return nil, false
@@ -721,6 +759,23 @@ func (r *relay) reservePort(clientID string) (net.Listener, int, error) {
 		}
 		return ln, true
 	}
+	bindAndClaim := func(port int) (net.Listener, int, error) {
+		ln, ok := tryBind(port)
+		if !ok {
+			return nil, 0, fmt.Errorf("permanent public port %d is unavailable; retry later", port)
+		}
+		if r.ports != nil {
+			if err := r.ports.claim(clientID, port); err != nil {
+				ln.Close()
+				r.releasePort(port)
+				return nil, 0, fmt.Errorf("persist public port: %w", err)
+			}
+		}
+		return ln, port, nil
+	}
+	if owned != 0 {
+		return bindAndClaim(owned)
+	}
 
 	// Prefer the port behind this host's custom address, then the sticky
 	// port, so a reconnecting host keeps its address.
@@ -733,13 +788,23 @@ func (r *relay) reservePort(clientID string) (net.Listener, int, error) {
 		}
 	}
 	if sticky != 0 {
-		if ln, ok := tryBind(sticky); ok {
+		if r.ports != nil {
+			// Preserve an existing custom address instead of moving it.
+			return bindAndClaim(sticky)
+		} else if ln, ok := tryBind(sticky); ok {
 			return ln, sticky, nil
 		}
 	}
 
 	for port := r.minPort; port <= r.maxPort; port++ {
 		if ln, ok := tryBind(port); ok {
+			if r.ports != nil {
+				if err := r.ports.claim(clientID, port); err != nil {
+					ln.Close()
+					r.releasePort(port)
+					return nil, 0, fmt.Errorf("persist public port: %w", err)
+				}
+			}
 			return ln, port, nil
 		}
 	}
@@ -1045,8 +1110,24 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 	// Bound before the tunnel is published, so an eviction can never race
 	// with c.udp being set.
 	var udpErr error
-	if reg.UDP {
+	if reg.Bedrock {
+		if err := c.startBedrock(); err != nil {
+			// The client is not published/accounted yet. Do not use c.close here:
+			// it would decrement another live tunnel's per-source count.
+			ln.Close()
+			r.releasePort(port)
+			r.regSerialize.Unlock()
+			log.Printf("[relay] refused: token %s… client=%s: %v", clientID[:8], clientName, err)
+			sendErr(ws, err.Error())
+			ws.Close()
+			return
+		}
+	} else if reg.UDP {
 		udpErr = c.startUDP()
+	}
+	var voiceErr error
+	if reg.Voice || (reg.VoiceAuto && r.hasVoice(clientID)) {
+		voiceErr = c.startVoice()
 	}
 
 	r.mu.Lock()
@@ -1064,7 +1145,9 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 
 	r.regSerialize.Unlock()
 
-	portReply := Msg{Type: "port", Port: port}
+	portReply := Msg{Type: "port", Port: port, Rank: r.supporterRank(clientID, "")}
+	portReply.BedrockPort = c.bedrockPort
+	portReply.VoicePort = c.voicePort
 	if c.bin {
 		portReply.Bin = 1 // both sides now speak protocol v2 (binary payload frames)
 	}
@@ -1087,6 +1170,9 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		log.Printf("[udp] port %d: %v", port, udpErr)
 		c.send(Msg{Type: "udp_error", Message: "Bedrock (UDP) forwarding is unavailable right now."})
 	}
+	if voiceErr != nil {
+		c.send(Msg{Type: "voice_error", Message: voiceErr.Error()})
+	}
 	if r.names != nil {
 		if e, ok := r.names.forClient(clientID); ok {
 			if e.Port != port {
@@ -1100,14 +1186,27 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 	}
 
 	go r.acceptPlayers(c)
+	if c.bedrockLn != nil {
+		go r.acceptTCP(c, c.bedrockLn, true)
+	}
+	// Binding happens under regSerialize; forwarding starts only after publication
+	// and the port reply, so early UDP cannot send or tear down a partial client.
+	for _, u := range []*udpState{c.udp, c.voice} {
+		if u != nil {
+			go c.readUDPChannel(u)
+			go c.sweepUDPChannel(u)
+		}
+	}
 
 	defer func() {
+		r.regSerialize.Lock()
 		r.mu.Lock()
 		if r.clients[clientID] == c {
 			delete(r.clients, clientID)
 		}
 		r.mu.Unlock()
 		c.close(r)
+		r.regSerialize.Unlock()
 		c.mu.Lock()
 		peak := c.peakPlayers
 		c.mu.Unlock()
@@ -1178,13 +1277,20 @@ func (r *relay) handleClientMsg(c *client, m Msg) {
 		}
 
 	case "ping":
-		c.send(Msg{Type: "pong"})
+		c.send(Msg{Type: "pong", Rank: r.supporterRank(c.id, "")})
 
 	case "udp":
 		c.handleHostUDP(m)
 
 	case "udp_close":
 		c.closeUDPSession(m.Conn, false)
+	case "voice_udp":
+		data, err := base64.StdEncoding.DecodeString(m.Data)
+		if err == nil {
+			c.deliverVoiceUDP(m.Conn, data)
+		}
+	case "voice_udp_close":
+		c.closeUDPChannelSession(c.voice, m.Conn, false)
 
 	case "claim_name":
 		if r.names == nil {
@@ -1253,12 +1359,17 @@ func (pc *playerConn) remoteHost() string {
 // acceptPlayers accepts vanilla players on the tunnel's public port and bridges
 // each connection to the host over the WebSocket.
 func (r *relay) acceptPlayers(c *client) {
+	r.acceptTCP(c, c.ln, false)
+}
+
+// Both public TCP endpoints use the same admission, deadlines and bounded queues.
+func (r *relay) acceptTCP(c *client, ln net.Listener, bedrock bool) {
 	for {
-		conn, err := c.ln.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go r.handlePlayer(c, conn)
+		go r.handleTCP(c, conn, bedrock)
 	}
 }
 
@@ -1283,15 +1394,26 @@ func (c *client) admitPlayer(id string, pc *playerConn, host string) bool {
 	key := limitKey(host)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.blocked[host] || len(c.players) >= maxPlayersPerTunnel || c.ipCounts[key] >= c.rel.playerLimit(key) {
+	if c.isClosed() || (pc.bedrock && c.bedrockLn == nil) || c.blocked[host] || len(c.players) >= maxPlayersPerTunnel || c.ipCounts[key] >= c.rel.playerLimit(key) {
 		return false
 	}
 	c.players[id] = pc
 	c.ipCounts[key]++
-	if len(c.players) > c.peakPlayers {
-		c.peakPlayers = len(c.players)
+	if players := c.gamePlayerCountLocked(); players > c.peakPlayers {
+		c.peakPlayers = players
 	}
 	return true
+}
+
+// Call with c.mu held. Signaling connections still consume admission slots.
+func (c *client) gamePlayerCountLocked() int {
+	count := 0
+	for _, pc := range c.players {
+		if !pc.bedrock {
+			count++
+		}
+	}
+	return count
 }
 
 // releasePlayerCount gives back the per-source slot a player held. Callers hold c.mu.
@@ -1302,6 +1424,10 @@ func (c *client) releasePlayerCountLocked(host string) {
 }
 
 func (r *relay) handlePlayer(c *client, conn net.Conn) {
+	r.handleTCP(c, conn, false)
+}
+
+func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 
 	id, err := newID()
@@ -1312,6 +1438,7 @@ func (r *relay) handlePlayer(c *client, conn net.Conn) {
 	}
 
 	pc := newPlayerConn(conn)
+	pc.bedrock = bedrock
 
 	// Check-and-reserve must be one atomic critical section — checking the
 	// caps and then inserting in two separate locked sections would let many
@@ -1321,9 +1448,11 @@ func (r *relay) handlePlayer(c *client, conn net.Conn) {
 		pc.close()
 		return
 	}
-	c.totalConns.Add(1)
+	if !bedrock {
+		c.totalConns.Add(1)
+	}
 
-	c.send(Msg{Type: "connect", Conn: id, IP: host})
+	c.send(Msg{Type: "connect", Conn: id, IP: host, Bedrock: bedrock})
 
 	// The payload is read straight into buf after room for a binary frame's header, so a v2 tunnel needs no second copy.
 	raw, _ := rawID(id)
@@ -1356,12 +1485,14 @@ func (r *relay) handlePlayer(c *client, conn net.Conn) {
 		}
 	}
 
-	c.send(Msg{Type: "close", Conn: id})
 	c.mu.Lock()
-	delete(c.players, id)
-	c.releasePlayerCountLocked(host)
+	if c.players[id] == pc {
+		delete(c.players, id)
+		c.releasePlayerCountLocked(host)
+	}
 	c.mu.Unlock()
 	pc.close()
+	c.send(Msg{Type: "close", Conn: id})
 }
 
 // close tears down a client's listener and all player connections, releases
@@ -1374,9 +1505,16 @@ func (c *client) close(r *relay) {
 		if c.ln != nil {
 			c.ln.Close()
 		}
+		if c.bedrockLn != nil {
+			c.bedrockLn.Close()
+		}
 		c.mu.Lock()
+		if c.closed != nil {
+			close(c.closed)
+		}
 		players := c.players
 		c.players = make(map[string]*playerConn)
+		c.ipCounts = make(map[string]int)
 		c.mu.Unlock()
 		for _, pc := range players {
 			pc.close()
@@ -1384,8 +1522,14 @@ func (c *client) close(r *relay) {
 		if c.udp != nil {
 			c.udp.close()
 		}
-		if c.closed != nil {
-			close(c.closed)
+		if c.voice != nil {
+			c.voice.close()
+		}
+		if c.voicePort != 0 {
+			r.releasePort(c.voicePort)
+		}
+		if c.bedrockPort != 0 {
+			r.releasePort(c.bedrockPort)
 		}
 		r.stopDirect(c) // players of a stopped host go back to the relay, and its IP leaves DNS
 		r.hostGone(c)   // its join code stops working and players waiting to connect are told
@@ -1411,7 +1555,7 @@ func (r *relay) apiStatus(w http.ResponseWriter, req *http.Request) {
 	var totalIn, totalOut, totalConns int64
 	for _, c := range r.clients {
 		c.mu.Lock()
-		players := len(c.players)
+		players := c.gamePlayerCountLocked()
 		c.mu.Unlock()
 		totalPlayers += players
 		totalIn += c.bytesIn.Load()
