@@ -37,6 +37,10 @@ a token should be treated as a secret**, the same way you'd treat a password.
   database of registered hosts. That's a deliberate product decision, not an
   oversight — don't read "any well-formed token is accepted" as a bug.
 
+The relay itself stays accountless. VoxelPort's own apps additionally ask hosts to sign in with Discord and join
+the VoxelPort Discord server before they go public. The apps and a separate accounts service enforce that rule; the
+relay never checks it, so a relay you run yourself needs none of it.
+
 ### Token gate (`-token-secret`)
 
 An optional flag requires every accepted token to start with `vp_<secret>…`.
