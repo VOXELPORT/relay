@@ -244,6 +244,76 @@ func TestReconnectKeepsStickyPort(t *testing.T) {
 	}
 }
 
+func TestAsleepMessageSetsFlagAndAwakeClearsIt(t *testing.T) {
+	srv, r := newTestServerWithConfig(testConfig())
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_sleeptoken1234567"})
+	readMsg(t, ws) // port
+
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond) // handleClientMsg runs on the read goroutine
+	r.mu.Lock()
+	c := r.clients[clientIDFor("vp_sleeptoken1234567")]
+	asleep := c.asleep
+	r.mu.Unlock()
+	if !asleep {
+		t.Fatal("expected asleep to be set")
+	}
+
+	writeMsg(t, ws, Msg{Type: "awake"})
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	asleep = c.asleep
+	r.mu.Unlock()
+	if asleep {
+		t.Fatal("expected asleep to be cleared")
+	}
+}
+
+// An "asleep" before "register" hits the same first-frame-must-be-register gate as any other
+// non-register message (pre-existing relay.go behavior, not specific to "asleep"): the connection
+// is closed, never reaching handleClientMsg's new case at all. This pins that the relay does not
+// crash or panic on this message's new Type going through that existing, unrelated gate.
+func TestAsleepBeforeRegisterHitsTheExistingRegisterGate(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "asleep"}) // no register yet
+	errMsg := readMsg(t, ws)
+	if errMsg.Type != "error" || errMsg.Message != "expected register frame" {
+		t.Fatalf("expected the existing register-gate rejection, got %+v", errMsg)
+	}
+}
+
+func TestReconnectStartsNotAsleepEvenIfPriorConnectionSleptIt(t *testing.T) {
+	srv, r := newTestServerWithConfig(testConfig())
+	defer srv.Close()
+	token := "vp_resleeptoken123456"
+
+	ws1 := dialWS(t, srv)
+	writeMsg(t, ws1, Msg{Type: "register", Token: token})
+	readMsg(t, ws1)
+	writeMsg(t, ws1, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+	ws1.Close()
+
+	ws2 := dialWS(t, srv)
+	defer ws2.Close()
+	writeMsg(t, ws2, Msg{Type: "register", Token: token})
+	readMsg(t, ws2)
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	c := r.clients[clientIDFor(token)]
+	asleep := c.asleep
+	r.mu.Unlock()
+	if asleep {
+		t.Fatal("a fresh registration must not start asleep")
+	}
+}
+
 // TestRegistrationRateLimit confirms a single source IP can't register an
 // unbounded number of fake tunnels (port-pool exhaustion protection).
 func TestRegistrationRateLimit(t *testing.T) {

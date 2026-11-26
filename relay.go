@@ -308,6 +308,7 @@ type client struct {
 
 	badFrameAt atomic.Int64 // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
 	listing    *Listing     // public server-list entry, nil unless the host opted in (guarded by mu)
+	asleep     bool         // host told us its local server is idle/stopped (guarded by mu); used to reject joiners with a "waking up" message
 
 	name  string // app and version the host reported (cleaned), for the log only
 	route string // "direct" (the relay's own TLS listener) or "tunnel" (behind Cloudflare Tunnel or a proxy)
@@ -1326,6 +1327,16 @@ func (r *relay) handleClientMsg(c *client, m Msg) {
 			c.send(Msg{Type: "name"})
 			r.refreshDirect(c)
 		}()
+
+	case "asleep":
+		c.mu.Lock()
+		c.asleep = true
+		c.mu.Unlock()
+
+	case "awake":
+		c.mu.Lock()
+		c.asleep = false
+		c.mu.Unlock()
 
 	case "p2p", "p2p_rotate", "peer_signal", "peer_close":
 		// Join codes: a host lets players connect to it peer-to-peer (join.go).
