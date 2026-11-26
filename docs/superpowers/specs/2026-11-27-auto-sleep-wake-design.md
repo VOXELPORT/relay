@@ -56,11 +56,33 @@ than requiring the owner to notice and press Start by hand.
   the only thing that talks to the relay; `ServerProcess` (same crate) is the
   only thing that runs the Minecraft process. Neither currently knows about
   the other's lifecycle — wiring that up is app-level, not inside either.
-- Must not require a Minecraft protocol library. Rejecting a connection with
-  a plain-text disconnect uses the same legacy ping/disconnect mechanism
-  Minecraft servers have supported since 1.6 (a single length-prefixed UTF-16
-  string over the raw TCP socket, no handshake needed) — simple enough to
-  write by hand, well short of implementing the real protocol.
+- **Correction (post-implementation, caught by final review):** the original
+  version of this constraint claimed a single legacy (pre-1.7) `0xFF`
+  disconnect packet "every Minecraft client version understands... before any
+  handshake." That claim is wrong and was never verified against real
+  protocol docs before this design was written. The legacy `0xFF` kick is a
+  *response to a client-initiated legacy ping* (the client sends `0xFE` or
+  `0xFE 0x01 0xFA` first); a modern (1.7+) client connecting to actually join
+  never sends that probe and never reads an unsolicited `0xFF` byte as
+  anything meaningful — it reads the stream as VarInt-framed packets from the
+  first byte, so an unsolicited `0xFF` is read as part of a malformed packet
+  and produces a decoder error, not a readable message. Since 1.7 is the
+  floor of every Minecraft version VoxelPort actually supports, the original
+  approach's core promise (every current player sees the wake-up text) does
+  not hold for any of them. Verified against
+  [wiki.vg Server List Ping](https://wikivg.booky.dev/Server_List_Ping),
+  [VoidMC protocol spec (handshake)](https://voidminecraft.github.io/VoidMC/reference/protocol-specs/v26.1.2/handshake.html),
+  and [VoidMC protocol spec (login)](https://voidminecraft.github.io/VoidMC/reference/protocol-specs/v26.1.2/login.html).
+  The constraint is now: the relay reads the client's initial **Handshake**
+  packet (serverbound, packet id `0x00` in the pre-login state: VarInt
+  protocol version, string server address, unsigned short port, VarInt
+  `next_state` — 1 = Status, 2 = Login) to learn what the client is actually
+  doing, and replies accordingly (see "Relay-side behavior when asleep"
+  below) instead of guessing with one fixed byte sequence. This is still
+  bounded, well short of "implementing the real protocol": the relay never
+  parses anything past the Handshake packet, never engages encryption or
+  compression, and the two reply shapes it sends (Login Disconnect, Status
+  response) are each one fixed, well-documented packet.
 
 ## Approaches considered
 
@@ -77,10 +99,16 @@ than requiring the owner to notice and press Start by hand.
    Minecraft wire protocol, which is new surface area worth its own
    design and testing once the simpler wake path is proven to work at all.
 3. **Relay rejects the connection with a disconnect reason, triggers wake in
-   the background** (approach #3) — **chosen**. No protocol parsing. A
-   connecting player's Minecraft client shows the disconnect reason as an
-   error dialog (standard Minecraft behavior for any disconnect before
-   login) and the player retries, by which time the server is usually up.
+   the background** (approach #3) — **chosen**. A connecting player's
+   Minecraft client shows the disconnect reason as an error dialog (standard
+   Minecraft behavior for any disconnect before login) and the player
+   retries, by which time the server is usually up. Originally scoped as
+   "no protocol parsing" using a single legacy `0xFF` packet; corrected
+   post-implementation (see the Constraints section above) to read the
+   client's Handshake packet first, since the legacy-only version does not
+   actually show the message to any supported client version. This is still
+   the chosen approach, not a fallback to approach #2 — it remains a single
+   rejection, not a live status screen.
 
 ## Protocol change (relay ⇄ desktop app)
 
@@ -114,14 +142,56 @@ capacity/rate limits still apply — a flood of join attempts while asleep is
 still bounded by the existing per-IP and per-tunnel caps) and before sending
 `connect` or relaying any bytes:
 
-- If asleep: write a legacy (pre-Netty, 1.6-style) server-to-client
-  disconnect: a single `0xFF` packet kind byte, then the reason string
-  ("This server is waking up. Try joining again in about 20 seconds.") as a
-  length-prefixed UTF-16BE string, then close the TCP connection. Release
-  the admitted player slot immediately (the connection never really joined).
-  Send `{"type":"wake"}` to the client over the WebSocket. Do not send
-  `connect` or enter the relay loop for this connection at all.
+- If asleep: read the first bytes off the connection to learn what it's
+  actually doing, then respond and close:
+  - **First byte is `0xFE`** (a legacy pre-1.7 client's server-list ping):
+    reply with the legacy `0xFF` kick — kind byte, then the reason string as
+    a length-prefixed UTF-16BE string — exactly as the original design did.
+    This path is kept because it is genuinely correct for the clients that
+    actually send `0xFE`; it was only ever wrong to use it unconditionally.
+  - **Otherwise, parse a Handshake packet** (VarInt length prefix, packet id
+    `0x00`, VarInt protocol version, string address, unsigned short port,
+    VarInt `next_state`):
+    - `next_state == 2` (Login): this is a real join attempt. Reply with a
+      **Login Disconnect** (clientbound, packet id `0x00` in the Login
+      state, VarInt-length-prefixed, body is the reason as a JSON text
+      component: `{"text":"This server is waking up. Try joining again in
+      about 20 seconds."}`), then close. **This is the only case that sends
+      `{"type":"wake"}`** — see the scanner/ping fix below.
+    - `next_state == 1` (Status): a server-list refresh, not a join attempt.
+      Reply with a minimal Status response (version name/protocol, zero
+      players, the same wake-up text as the MOTD) so the player's server
+      list shows something coherent, then close. Does **not** send `wake` —
+      a status ping is not evidence anyone is trying to play.
+    - Anything else (malformed, a port scanner, a client speaking a protocol
+      revision with a different `next_state` enum than expected, or no
+      bytes arriving before a short read timeout): close the connection with
+      no reply and no `wake`. A connection the relay cannot make sense of is
+      not treated as a join attempt.
+  - In every branch: release the admitted player slot immediately, before
+    reading or replying (the connection never really joined, and rejected
+    attempts must not show up in `admitPlayer`'s capacity/stats accounting —
+    see the Review Focus addition below). Always call the player
+    connection's real close path (`pc.close()`), not a bare `conn.Close()`,
+    so its write-loop goroutine and buffered outbox are released too — a
+    bare socket close here was a real goroutine leak caught by final review.
+  - **Bedrock signaling connections** (`bedrock == true` in `handleTCP`):
+    these are a separate signaling channel, not a Java client — a Java-shaped
+    disconnect means nothing to them. Skip the Handshake-parsing/reply
+    entirely for this case: just release the slot and close. Still send
+    `wake` (a Bedrock host trying to join is still a real join attempt the
+    app should know about), since that part of the fix doesn't depend on
+    Java protocol parsing.
+  - Do not send `connect` or enter the relay loop for any asleep connection.
 - If not asleep: unchanged, exactly today's behavior.
+
+**Why read before reject instead of reject-on-accept:** the whole point of
+telling a scanner or a stray TCP probe "go away, no wake" instead of "wake up,
+try again" is knowing which one it is, and that can only be known once the
+Handshake packet (or its absence) has actually been read. This read is
+bounded (a short deadline; a connection that sends nothing in time is closed
+with no reply, same as the "anything else" branch above) so a slow or silent
+prober cannot hold a goroutine open longer than that deadline.
 
 This affects only connections that arrive while `asleep` is set; a
 connection already bridging when `asleep` arrives is never interrupted (the
@@ -222,10 +292,15 @@ by accident:
 
 - Exact Rust types/signatures for the new `TunnelEvent` variant and the
   `mark_asleep`/`mark_awake` methods.
-- Exact byte layout of the legacy disconnect packet (well-documented; the
-  plan should pin the exact bytes with a hex-level test against a real
-  client library or fixture if one exists in the relay's test suite already
-  for anything protocol-adjacent).
+- Exact byte layouts of all three reply packets (legacy `0xFF` kick, Login
+  Disconnect, Status response) and of parsing the Handshake packet's VarInts
+  — all individually well-documented; the plan should pin each with a
+  hex-level test, and — given this exact area is where the original design
+  got the protocol wrong once already — a real-client verification step
+  (connecting an actual current Minecraft client to a test relay with a
+  sleeping tunnel and confirming the disconnect message actually renders)
+  before considering this done, not just a unit test against the relay's own
+  encoder.
 - Where in `voxelport-core` the sleep-settings persistence lives (likely
   alongside `settings.rs`).
 - Exact wording/placement of the Settings panel (match Android's copy
