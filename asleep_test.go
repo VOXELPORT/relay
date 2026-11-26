@@ -311,6 +311,96 @@ func TestAsleepRejectionIsNotCountedInStats(t *testing.T) {
 	}
 }
 
+// A sleeping tunnel never admits a rejection into ipCounts/players, so without a cap of its own the normal
+// per-source player limit would never see concurrent rejections as "full" — and a rejection now holds its
+// connection open for a few seconds (asleep.go's handshake read, reply, and linger), unlike the immediate
+// close the first version of this feature did. This proves asleepPending caps that hold the same way
+// ipCounts caps a live player: one source cannot keep more than playerLimit rejections in flight at once.
+func TestAsleepPendingRejectionsAreCappedPerSource(t *testing.T) {
+	_, ws, c, port := asleepTunnel(t, "vp_asleeppending12345")
+	// testConfig's per-source limit is set high (1000) so other tests aren't bound by it; the tunnel-wide
+	// cap (maxPlayersPerTunnel) is the one that actually binds here, and proves the same thing: asleepPending
+	// is checked against a real cap, not left unchecked.
+	limit := maxPlayersPerTunnel
+
+	var held []net.Conn
+	defer func() {
+		for _, p := range held {
+			p.Close()
+		}
+	}()
+	for i := 0; i < limit; i++ {
+		p := dialPort(t, port)
+		held = append(held, p)
+		// Never send a handshake: these sit in the 3s read-deadline window, holding their asleepPending slot.
+	}
+	time.Sleep(100 * time.Millisecond) // let admitPlayer run for every dial above
+
+	c.mu.Lock()
+	pending := c.totalAsleepPendingLocked()
+	c.mu.Unlock()
+	if pending != limit {
+		t.Fatalf("expected %d connections held pending, got %d", limit, pending)
+	}
+
+	// One more from the same source must be refused at once (admitRefused), not held: it gets no reply
+	// and the connection closes immediately, rather than waiting out the 3s handshake deadline.
+	extra := dialPort(t, port)
+	defer extra.Close()
+	extra.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	n, err := extra.Read(buf)
+	if n != 0 || err == nil {
+		t.Fatalf("expected the over-cap connection to be refused at once with no reply, got n=%d err=%v", n, err)
+	}
+
+	// No wake for a connection that never spoke the handshake, held or refused.
+	ws.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, _, err := ws.ReadMessage(); err == nil {
+		t.Fatal("expected no wake messages: none of these connections ever sent a Login handshake")
+	}
+}
+
+// Same cap, exercised at the per-source limit instead of the tunnel-wide one: with a low
+// MaxPlayersPerIPTunnel, asleepPending's own per-key check (not just the tunnel-wide total) is what
+// refuses the over-cap connection.
+func TestAsleepPendingRejectionsAreCappedPerSourceEvenBelowTheTunnelCap(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxPlayersPerIPTunnel = 3
+	srv, r := newTestServerWithConfig(cfg)
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	token := "vp_asleeppersrc123456"
+	writeMsg(t, ws, Msg{Type: "register", Token: token})
+	portMsg := readMsg(t, ws)
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	r.mu.Lock()
+	c := r.clients[clientIDFor(token)]
+	r.mu.Unlock()
+	waitAsleep(t, c, true)
+
+	var held []net.Conn
+	defer func() {
+		for _, p := range held {
+			p.Close()
+		}
+	}()
+	for i := 0; i < cfg.MaxPlayersPerIPTunnel; i++ {
+		held = append(held, dialPort(t, portMsg.Port))
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	extra := dialPort(t, portMsg.Port)
+	defer extra.Close()
+	extra.SetReadDeadline(time.Now().Add(1 * time.Second))
+	buf := make([]byte, 16)
+	n, err := extra.Read(buf)
+	if n != 0 || err == nil {
+		t.Fatalf("expected the over-cap connection to be refused at once, got n=%d err=%v", n, err)
+	}
+}
+
 // After "awake", a connection bridges exactly as it always has (connect is sent, bytes flow).
 func TestAwakeTunnelBridgesNormallyAfterSleeping(t *testing.T) {
 	_, ws, c, port := asleepTunnel(t, "vp_asleepawake1234567")

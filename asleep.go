@@ -149,10 +149,12 @@ func statusResponsePacket(reason string) []byte {
 }
 
 // rejectWhileAsleep answers a connection that reached a sleeping tunnel, then closes it. pc was never
-// admitted (admitPlayer returns admitAsleep without inserting it), so there is no slot to release and
-// nothing was counted. Every path ends in pc.close(), which also stops pc's writer goroutine.
-func (c *client) rejectWhileAsleep(pc *playerConn) {
+// admitted to c.players (admitPlayer returns admitAsleep without inserting it) — only the asleepPending
+// in-flight count was taken for host, and this is what gives it back. Every path ends in pc.close(),
+// which also stops pc's writer goroutine.
+func (c *client) rejectWhileAsleep(pc *playerConn, host string) {
 	defer pc.close()
+	defer c.releaseAsleepPending(host)
 
 	// A Bedrock signaling connection is not a Java client: a Java-protocol reply means nothing to it.
 	// A Bedrock host connecting is still a real join attempt, though.

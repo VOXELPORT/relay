@@ -307,9 +307,10 @@ type client struct {
 	voicePort int
 	bin       bool // protocol v2: payloads travel as binary frames (set before the tunnel is published, never changed)
 
-	badFrameAt atomic.Int64 // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
-	listing    *Listing     // public server-list entry, nil unless the host opted in (guarded by mu)
-	asleep     bool         // host told us its local server is idle/stopped (guarded by mu); used to reject joiners with a "waking up" message
+	badFrameAt    atomic.Int64   // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
+	listing       *Listing       // public server-list entry, nil unless the host opted in (guarded by mu)
+	asleep        bool           // host told us its local server is idle/stopped (guarded by mu); used to reject joiners with a "waking up" message
+	asleepPending map[string]int // limitKey(source IP) -> rejections currently in flight while asleep (guarded by mu); bounds asleep.go's hold time the same way ipCounts bounds a live player
 
 	name  string // app and version the host reported (cleaned), for the log only
 	route string // "direct" (the relay's own TLS listener) or "tunnel" (behind Cloudflare Tunnel or a proxy)
@@ -1410,7 +1411,12 @@ func (c *client) deliverToPlayer(id string, payload []byte) bool {
 //
 // A sleeping tunnel (see asleep.go) still applies every cap and block first, but then admits nothing: it
 // returns admitAsleep without inserting the player or touching ipCounts/peakPlayers, so a rejected attempt
-// never shows up in the tunnel's accounting and there is no slot to give back.
+// never shows up in the tunnel's accounting and there is no slot to give back. Because nothing is counted
+// there, the normal caps above would never see a sleeping tunnel's concurrent rejections as "full" — a
+// rejection now holds the connection for a few seconds (asleep.go), so without a cap of its own a single
+// source could keep an unbounded number of connections open against a sleeping tunnel. asleepPending is
+// that cap: a per-source count of rejections currently in flight, checked and incremented here, decremented
+// by rejectWhileAsleep once it's done with the connection.
 func (c *client) admitPlayer(id string, pc *playerConn, host string) admission {
 	key := limitKey(host)
 	c.mu.Lock()
@@ -1419,6 +1425,13 @@ func (c *client) admitPlayer(id string, pc *playerConn, host string) admission {
 		return admitRefused
 	}
 	if c.asleep {
+		if c.totalAsleepPendingLocked() >= maxPlayersPerTunnel || c.asleepPending[key] >= c.rel.playerLimit(key) {
+			return admitRefused
+		}
+		if c.asleepPending == nil {
+			c.asleepPending = map[string]int{}
+		}
+		c.asleepPending[key]++
 		return admitAsleep
 	}
 	c.players[id] = pc
@@ -1427,6 +1440,26 @@ func (c *client) admitPlayer(id string, pc *playerConn, host string) admission {
 		c.peakPlayers = players
 	}
 	return admitted
+}
+
+// totalAsleepPendingLocked sums every source's in-flight rejection count, for the tunnel-wide cap. Call with c.mu held.
+func (c *client) totalAsleepPendingLocked() int {
+	total := 0
+	for _, n := range c.asleepPending {
+		total += n
+	}
+	return total
+}
+
+// releaseAsleepPending gives back a source's in-flight rejection slot once rejectWhileAsleep is done with
+// the connection.
+func (c *client) releaseAsleepPending(host string) {
+	key := limitKey(host)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.asleepPending[key] > 0 {
+		c.asleepPending[key]--
+	}
 }
 
 // admission is admitPlayer's answer for one new connection.
@@ -1503,7 +1536,7 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 		return
 	case admitAsleep:
 		// Never bridged and never counted: answer it ourselves (no "connect" to the host) and close.
-		c.rejectWhileAsleep(pc)
+		c.rejectWhileAsleep(pc, host)
 		return
 	}
 	if !bedrock {
