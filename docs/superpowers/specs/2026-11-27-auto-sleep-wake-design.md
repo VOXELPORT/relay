@@ -168,6 +168,23 @@ still bounded by the existing per-IP and per-tunnel caps) and before sending
       bytes arriving before a short read timeout): close the connection with
       no reply and no `wake`. A connection the relay cannot make sense of is
       not treated as a join attempt.
+
+    **Deferred polish, not required for correctness (both confirmed safe to
+    defer by re-review; worth doing once the real-client test below has run
+    at least once):** `next_state == 3` (Transfer, MC 1.20.5+, used when
+    another server transfers a player — not the normal "a friend typed in an
+    address" path) is currently treated as unknown/noise, so a transferred
+    player simply sees the connection drop rather than a message; vanilla
+    itself answers a Transfer handshake with a Login Disconnect, so folding
+    `next_state == 3` into the Login case (`case 2, 3:`) would be
+    protocol-correct and a one-line change if this matters in practice. The
+    Status response's `protocol` field is currently a placeholder (`0`),
+    which a modern client renders as a version mismatch (the server name
+    shown in red) even though the actual wake-up text — the thing players
+    need to see — still renders as the MOTD regardless; echoing the client's
+    own protocol version back (already parsed and available, just discarded)
+    would make the server-list entry look like an ordinary empty server
+    instead.
   - In every branch: release the admitted player slot immediately, before
     reading or replying (the connection never really joined, and rejected
     attempts must not show up in `admitPlayer`'s capacity/stats accounting —
@@ -192,6 +209,27 @@ Handshake packet (or its absence) has actually been read. This read is
 bounded (a short deadline; a connection that sends nothing in time is closed
 with no reply, same as the "anything else" branch above) so a slow or silent
 prober cannot hold a goroutine open longer than that deadline.
+
+**A second cap, found by re-review after the first implementation landed:**
+reading before rejecting means a rejection now holds its connection (and a
+goroutine, and a few KB of buffers) for up to several seconds instead of
+closing immediately — and because a sleeping tunnel's rejections never touch
+`c.players`/`c.ipCounts` (the whole point of not skewing stats), the normal
+per-source and tunnel-wide caps that bound a flood of *live* connections
+never see a flood of *rejections* as "full" either. Without its own cap, one
+source could hold an unbounded number of connections open against any
+sleeping tunnel — a file-descriptor exhaustion risk for the whole relay
+process, not just that one tunnel. The fix: a separate in-flight counter,
+`asleepPending` (per-source, same `limitKey` shape as `ipCounts`), checked
+and incremented inside `admitPlayer`'s existing critical section right
+before returning `admitAsleep`, against the same per-source and tunnel-wide
+cap values a live connection is held to — and decremented by
+`rejectWhileAsleep` once it's done with the connection, regardless of which
+branch it took. This keeps the "never shows up in capacity/stats accounting"
+property for the real stats (`players`, `ipCounts`, `peakPlayers`,
+`totalConns`) while still bounding how many rejections can be in flight at
+once — `asleepPending` is a concurrency limiter, not a stats counter, so
+it doesn't reintroduce the skew the original fix removed.
 
 This affects only connections that arrive while `asleep` is set; a
 connection already bridging when `asleep` arrives is never interrupted (the
