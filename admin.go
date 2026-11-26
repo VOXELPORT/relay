@@ -145,6 +145,8 @@ type adminTunnel struct {
 	Listing     *Listing  `json:"listing,omitempty"`
 	Hidden      bool      `json:"hidden"`
 	Supporter   bool      `json:"supporter"`
+	Rank        string    `json:"rank"`
+	VoicePort   int       `json:"voice_port,omitempty"`
 }
 
 type adminName struct {
@@ -155,6 +157,7 @@ type adminName struct {
 	LastSeen  time.Time `json:"last_seen"`
 	Online    bool      `json:"online"`
 	Supporter bool      `json:"supporter"`
+	Rank      string    `json:"rank"`
 }
 
 func (r *relay) adminState() map[string]any {
@@ -182,6 +185,9 @@ func (r *relay) adminState() map[string]any {
 		}
 		c.mu.Lock()
 		for _, pc := range c.players {
+			if pc.bedrock {
+				continue // signaling connections share admission but are not game players
+			}
 			t.Players = append(t.Players, pc.remoteHost())
 		}
 		t.Peak = c.peakPlayers
@@ -200,7 +206,9 @@ func (r *relay) adminState() map[string]any {
 			t.Name = r.names.nameFor(c.id)
 		}
 		t.Hidden = r.hidden.hides(c.id, t.Name)
-		t.Supporter = r.supporters.has(c.id, t.Name)
+		t.Supporter = r.hasSupporter(c.id, t.Name)
+		t.Rank = r.supporterRank(c.id, t.Name)
+		t.VoicePort = c.voicePort
 		players += len(t.Players) + t.UDPSessions
 		liveIn += t.BytesIn
 		liveOut += t.BytesOut
@@ -212,7 +220,7 @@ func (r *relay) adminState() map[string]any {
 	names := []adminName{}
 	if r.names != nil {
 		for _, e := range r.names.list() {
-			names = append(names, adminName{Name: e.Name, ID: e.ClientID[:12], Port: e.Port, Created: e.Created, LastSeen: e.LastSeen, Online: online[e.ClientID], Supporter: r.supporters.has(e.ClientID, e.Name)})
+			names = append(names, adminName{Name: e.Name, ID: e.ClientID[:12], Port: e.Port, Created: e.Created, LastSeen: e.LastSeen, Online: online[e.ClientID], Supporter: r.hasSupporter(e.ClientID, e.Name), Rank: r.supporterRank(e.ClientID, e.Name)})
 		}
 	}
 	var hidden, banned, supporters []string
@@ -254,6 +262,7 @@ func (r *relay) adminState() map[string]any {
 		"banned":  nonNil(banned),
 		// Hosts thanked for supporting VoxelPort (see supporterList).
 		"supporters": nonNil(supporters),
+		"ranks":      r.ranks.list(),
 	}
 }
 
@@ -291,12 +300,13 @@ func (r *relay) fullClientID(prefix string) string {
 }
 
 type adminAction struct {
-	Action string `json:"action"` // kick | ban | unban | hide | unhide | supporter | unsupporter | grant_name | release_name | notice | clear_notice
-	ID     string `json:"id"`     // client-ID prefix (kick, ban, unban, hide, unhide, supporter, unsupporter, grant_name, release_name)
+	Action string `json:"action"` // kick | ban | unban | hide | unhide | supporter | unsupporter | grant_name | release_name | notice | clear_notice | set_rank
+	ID     string `json:"id"`     // client-ID prefix (kick, ban, unban, hide, unhide, supporter, unsupporter, grant_name, release_name, set_rank)
 	Name   string `json:"name"`   // or a custom-address name (hide, unhide, supporter, unsupporter); the short name to give (grant_name)
 
 	Message string `json:"message"` // notice: what to tell every host ("The relay restarts in 10 minutes.")
 	Minutes int    `json:"minutes"` // notice: how many minutes until it happens (0 = just information)
+	Rank    string `json:"rank"`    // set_rank: the tier to record ("free", "supporter", "supporter_plus", ...)
 }
 
 func (r *relay) adminDo(a adminAction) error {
@@ -306,6 +316,11 @@ func (r *relay) adminDo(a adminAction) error {
 		return errors.New("id must be at least 8 hex characters")
 	}
 	switch a.Action {
+	case "set_rank":
+		if r.ranks == nil {
+			return errors.New("rank management needs -data-dir")
+		}
+		return r.ranks.set(id, a.Rank)
 	case "notice":
 		if _, err := r.setNotice(a.Message, a.Minutes); err != nil {
 			return err
