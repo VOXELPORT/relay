@@ -344,14 +344,26 @@ func TestAsleepPendingRejectionsAreCappedPerSource(t *testing.T) {
 	}
 
 	// One more from the same source must be refused at once (admitRefused), not held: it gets no reply
-	// and the connection closes immediately, rather than waiting out the 3s handshake deadline.
+	// and the connection closes immediately, rather than waiting out the 3s handshake deadline. The read
+	// deadline here (well inside that 3s window) is what tells the two outcomes apart: a close arrives
+	// well under it, but a held connection would still be open when it fires, reading back as a timeout
+	// error rather than EOF/reset — so a timeout here is a failure, not just "no reply", or this test
+	// would pass just as well with the cap silently missing.
 	extra := dialPort(t, port)
 	defer extra.Close()
 	extra.SetReadDeadline(time.Now().Add(1 * time.Second))
 	buf := make([]byte, 16)
+	start := time.Now()
 	n, err := extra.Read(buf)
+	elapsed := time.Since(start)
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("the over-cap connection was held instead of refused at once (read timed out after %v)", elapsed)
+	}
 	if n != 0 || err == nil {
 		t.Fatalf("expected the over-cap connection to be refused at once with no reply, got n=%d err=%v", n, err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected an immediate refusal, took %v", elapsed)
 	}
 
 	// No wake for a connection that never spoke the handshake, held or refused.
@@ -391,13 +403,30 @@ func TestAsleepPendingRejectionsAreCappedPerSourceEvenBelowTheTunnelCap(t *testi
 	}
 	time.Sleep(100 * time.Millisecond)
 
+	c.mu.Lock()
+	pending := c.asleepPending[limitKey("127.0.0.1")]
+	c.mu.Unlock()
+	if pending != cfg.MaxPlayersPerIPTunnel {
+		t.Fatalf("expected %d connections held pending for this source, got %d", cfg.MaxPlayersPerIPTunnel, pending)
+	}
+
+	// Same timeout-vs-fast-close distinction as TestAsleepPendingRejectionsAreCappedPerSource: a timeout
+	// here means the connection was held, not refused, which would mean the per-source check did nothing.
 	extra := dialPort(t, portMsg.Port)
 	defer extra.Close()
 	extra.SetReadDeadline(time.Now().Add(1 * time.Second))
 	buf := make([]byte, 16)
+	start := time.Now()
 	n, err := extra.Read(buf)
+	elapsed := time.Since(start)
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("the over-cap connection was held instead of refused at once (read timed out after %v)", elapsed)
+	}
 	if n != 0 || err == nil {
 		t.Fatalf("expected the over-cap connection to be refused at once, got n=%d err=%v", n, err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected an immediate refusal, took %v", elapsed)
 	}
 }
 
