@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gorilla/websocket"
 )
@@ -1695,5 +1696,135 @@ func TestHostCloseFlushesPendingData(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+func TestLegacyDisconnectByteLayout(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	go func() { writeLegacyDisconnect(server, "hello") }()
+	buf := make([]byte, 64)
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	data := buf[:n]
+	if data[0] != 0xFF {
+		t.Fatalf("expected kind byte 0xFF, got %#x", data[0])
+	}
+	// A length-prefixed (big-endian uint16, UTF-16BE code units) string follows.
+	strLen := int(data[1])<<8 | int(data[2])
+	if strLen != len("hello") {
+		t.Fatalf("expected string length %d, got %d", len("hello"), strLen)
+	}
+	raw := data[3 : 3+strLen*2]
+	decoded := make([]uint16, strLen)
+	for i := range decoded {
+		decoded[i] = uint16(raw[i*2])<<8 | uint16(raw[i*2+1])
+	}
+	got := string(utf16.Decode(decoded))
+	if got != "hello" {
+		t.Fatalf("expected %q, got %q", "hello", got)
+	}
+}
+
+func TestConnectingWhileAsleepGetsDisconnectedAndTriggersWake(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_asleeptoken1234567"})
+	portMsg := readMsg(t, ws)
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+
+	player, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
+	if err != nil {
+		t.Fatalf("player dial: %v", err)
+	}
+	defer player.Close()
+
+	// The app is told someone wants in.
+	wakeMsg := readMsg(t, ws)
+	if wakeMsg.Type != "wake" {
+		t.Fatalf("expected wake, got %+v", wakeMsg)
+	}
+
+	// The player is disconnected with a readable reason, never bridged.
+	player.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	_, err = player.Read(buf)
+	if err != nil {
+		t.Fatalf("player read: %v", err)
+	}
+	if buf[0] != 0xFF {
+		t.Fatalf("expected a legacy disconnect, got first byte %#x", buf[0])
+	}
+	if n2, err2 := player.Read(buf); err2 == nil && n2 > 0 {
+		t.Fatalf("expected the connection to close after the disconnect, got more data: %q", buf[:n2])
+	}
+
+	// No "connect" was ever sent for this attempt.
+	ws.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, _, err := ws.ReadMessage(); err == nil {
+		t.Fatal("expected no further messages (no connect) for a rejected sleeping connection")
+	}
+}
+
+func TestAsleepConnectionDoesNotLeakAdmittedSlot(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_leaktoken12345678"})
+	portMsg := readMsg(t, ws)
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+
+	// maxPlayersPerTunnel rejected connections in a row must never exhaust the tunnel's player cap.
+	for i := 0; i < maxPlayersPerTunnel+5; i++ {
+		p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		readMsg(t, ws) // the wake message for this attempt
+		buf := make([]byte, 16)
+		p.SetReadDeadline(time.Now().Add(2 * time.Second))
+		p.Read(buf) // drain the disconnect
+		p.Close()
+	}
+}
+
+// A player's rejection must not wait on the app's WebSocket write (the "wake" message) actually
+// being read or acknowledged by the app. Unlike closing the WebSocket (which tears down the whole
+// tunnel, including the public listener, via the control connection's own read-error cleanup — not
+// a scenario this feature can be tested against), this leaves the connection open but never reads
+// from it, so any write to it just sits in the OS socket buffer: a real "app is slow/unresponsive"
+// condition, with the tunnel still alive, that c.send's existing deadline-bounded, error-ignored
+// design (see wsWriteTimeout) must not let delay the player-facing disconnect.
+func TestWakeIsSentEvenIfAppWebSocketIsSlowWithoutDelayingDisconnect(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_slowtoken12345678"})
+	portMsg := readMsg(t, ws)
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+	// From here on, nothing reads from ws: the app is unresponsive, but the control connection
+	// (and so the tunnel and its public port) stays up.
+
+	start := time.Now()
+	player, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
+	if err != nil {
+		t.Fatalf("player dial: %v", err)
+	}
+	defer player.Close()
+	buf := make([]byte, 16)
+	player.SetReadDeadline(time.Now().Add(2 * time.Second))
+	player.Read(buf)
+	if time.Since(start) > time.Second {
+		t.Fatalf("rejection took too long with an unresponsive app connection: %v", time.Since(start))
 	}
 }

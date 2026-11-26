@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gorilla/websocket"
 )
@@ -1443,6 +1444,26 @@ func (r *relay) handlePlayer(c *client, conn net.Conn) {
 	r.handleTCP(c, conn, false)
 }
 
+// writeLegacyDisconnect sends a pre-login ("legacy") Minecraft disconnect packet: kind byte 0xFF, then the reason string
+// as a big-endian uint16 length (in UTF-16 code units) followed by the reason encoded as big-endian UTF-16BE. Every
+// Minecraft client version understands this packet before any handshake, so it's the one disconnect shape that always
+// renders a readable message regardless of protocol version. The write is deadline-bounded so a stalled player socket
+// can't hang the relay goroutine handling it.
+func writeLegacyDisconnect(conn net.Conn, reason string) error {
+	units := utf16.Encode([]rune(reason))
+	buf := make([]byte, 3+len(units)*2)
+	buf[0] = 0xFF
+	buf[1] = byte(len(units) >> 8)
+	buf[2] = byte(len(units))
+	for i, u := range units {
+		buf[3+i*2] = byte(u >> 8)
+		buf[3+i*2+1] = byte(u)
+	}
+	conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, err := conn.Write(buf)
+	return err
+}
+
 func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 
@@ -1466,6 +1487,20 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	}
 	if !bedrock {
 		c.totalConns.Add(1)
+	}
+
+	c.mu.Lock()
+	asleep := c.asleep
+	c.mu.Unlock()
+	if asleep {
+		c.mu.Lock()
+		delete(c.players, id)
+		c.releasePlayerCountLocked(host)
+		c.mu.Unlock()
+		writeLegacyDisconnect(conn, "This server is waking up. Try joining again in about 20 seconds.")
+		conn.Close()
+		c.send(Msg{Type: "wake"})
+		return
 	}
 
 	c.send(Msg{Type: "connect", Conn: id, IP: host, Bedrock: bedrock})
