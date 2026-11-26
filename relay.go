@@ -1407,20 +1407,36 @@ func (c *client) deliverToPlayer(id string, payload []byte) bool {
 // admitPlayer registers a new player on the tunnel if the caps allow it: the tunnel-wide cap, and the per-source cap, where
 // a source is a limitKey (an IPv4 address, or an IPv6 /64 — one household, however many addresses it uses). Check and insert
 // are one critical section, so concurrent connections can't all see room and overrun the cap together.
-func (c *client) admitPlayer(id string, pc *playerConn, host string) bool {
+//
+// A sleeping tunnel (see asleep.go) still applies every cap and block first, but then admits nothing: it
+// returns admitAsleep without inserting the player or touching ipCounts/peakPlayers, so a rejected attempt
+// never shows up in the tunnel's accounting and there is no slot to give back.
+func (c *client) admitPlayer(id string, pc *playerConn, host string) admission {
 	key := limitKey(host)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.isClosed() || (pc.bedrock && c.bedrockLn == nil) || c.blocked[host] || len(c.players) >= maxPlayersPerTunnel || c.ipCounts[key] >= c.rel.playerLimit(key) {
-		return false
+		return admitRefused
+	}
+	if c.asleep {
+		return admitAsleep
 	}
 	c.players[id] = pc
 	c.ipCounts[key]++
 	if players := c.gamePlayerCountLocked(); players > c.peakPlayers {
 		c.peakPlayers = players
 	}
-	return true
+	return admitted
 }
+
+// admission is admitPlayer's answer for one new connection.
+type admission int
+
+const (
+	admitted     admission = iota // registered on the tunnel: bridge it
+	admitRefused                  // over a cap, blocked, or the tunnel is closing: just close it
+	admitAsleep                   // within the caps, but the host's server is asleep: rejectWhileAsleep
+)
 
 // Call with c.mu held. Signaling connections still consume admission slots.
 func (c *client) gamePlayerCountLocked() int {
@@ -1445,10 +1461,10 @@ func (r *relay) handlePlayer(c *client, conn net.Conn) {
 }
 
 // writeLegacyDisconnect sends a pre-login ("legacy") Minecraft disconnect packet: kind byte 0xFF, then the reason string
-// as a big-endian uint16 length (in UTF-16 code units) followed by the reason encoded as big-endian UTF-16BE. Every
-// Minecraft client version understands this packet before any handshake, so it's the one disconnect shape that always
-// renders a readable message regardless of protocol version. The write is deadline-bounded so a stalled player socket
-// can't hang the relay goroutine handling it.
+// as a big-endian uint16 length (in UTF-16 code units) followed by the reason encoded as big-endian UTF-16BE. It is
+// only meaningful as the answer to a legacy (pre-1.7) client's 0xFE server-list ping; a 1.7+ client reads an
+// unsolicited 0xFF as a malformed packet, so rejectWhileAsleep (asleep.go) sends it only after reading a 0xFE.
+// The write is deadline-bounded so a stalled player socket can't hang the relay goroutine handling it.
 func writeLegacyDisconnect(conn net.Conn, reason string) error {
 	units := utf16.Encode([]rune(reason))
 	buf := make([]byte, 3+len(units)*2)
@@ -1481,26 +1497,17 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	// caps and then inserting in two separate locked sections would let many
 	// concurrent connections all observe room below the limit before any of
 	// them actually claims a slot, letting the real count run over the cap.
-	if !c.admitPlayer(id, pc, host) {
+	switch c.admitPlayer(id, pc, host) {
+	case admitRefused:
 		pc.close()
+		return
+	case admitAsleep:
+		// Never bridged and never counted: answer it ourselves (no "connect" to the host) and close.
+		c.rejectWhileAsleep(pc)
 		return
 	}
 	if !bedrock {
 		c.totalConns.Add(1)
-	}
-
-	c.mu.Lock()
-	asleep := c.asleep
-	c.mu.Unlock()
-	if asleep {
-		c.mu.Lock()
-		delete(c.players, id)
-		c.releasePlayerCountLocked(host)
-		c.mu.Unlock()
-		writeLegacyDisconnect(conn, "This server is waking up. Try joining again in about 20 seconds.")
-		conn.Close()
-		c.send(Msg{Type: "wake"})
-		return
 	}
 
 	c.send(Msg{Type: "connect", Conn: id, IP: host, Bedrock: bedrock})
