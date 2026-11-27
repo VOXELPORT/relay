@@ -50,7 +50,11 @@ func asleepListText(device string) string {
 
 // asleepJoinText is what a player is told after a join attempt, which does wake it.
 func asleepJoinText(device string) string {
-	return "This server was sleeping to save resources on the host's " + device + ". It is waking up now: try joining again in about 20 seconds."
+	wait := "about 20 seconds"
+	if device == "phone" {
+		wait = "about a minute" // a phone took about 45 seconds when measured
+	}
+	return "This server was sleeping to save resources on the host's " + device + ". It is waking up now: try joining again in " + wait + "."
 }
 
 type joinIntent int

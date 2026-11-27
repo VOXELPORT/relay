@@ -590,7 +590,7 @@ func TestAsleepTextsNameTheHostsDevice(t *testing.T) {
 	if got, want := asleepListText("phone"), "Sleeping to save resources on the host's phone.\nJoin to wake it up."; got != want {
 		t.Fatalf("list = %q", got)
 	}
-	if got, want := asleepJoinText("phone"), "This server was sleeping to save resources on the host's phone. It is waking up now: try joining again in about 20 seconds."; got != want {
+	if got, want := asleepJoinText("phone"), "This server was sleeping to save resources on the host's phone. It is waking up now: try joining again in about a minute."; got != want {
 		t.Fatalf("join = %q", got)
 	}
 }
@@ -625,5 +625,12 @@ func TestAsleepAndroidHostIsListedAsAPhone(t *testing.T) {
 	}
 	if got := string(utf16.Decode(units)); got != asleepListText("phone") {
 		t.Fatalf("legacy reply = %q", got)
+	}
+}
+
+// A PC wakes quickly; a phone took about 45 seconds when measured, so its players are told a minute.
+func TestAsleepJoinTextSaysHowLongToWait(t *testing.T) {
+	if got := asleepJoinText("PC"); got != wantAsleepJoinText {
+		t.Fatalf("PC join = %q", got)
 	}
 }
