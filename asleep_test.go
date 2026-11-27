@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
@@ -576,5 +577,53 @@ func TestPortReplyAnnouncesSleepSupport(t *testing.T) {
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_asleepannounce12345"})
 	if m := readMsg(t, ws); m.Type != "port" || !m.Sleep {
 		t.Fatalf("expected a port reply announcing sleep support, got %+v", m)
+	}
+}
+
+// The sleeping texts name what the server actually runs on: a phone host is not a PC.
+func TestAsleepTextsNameTheHostsDevice(t *testing.T) {
+	for client, device := range map[string]string{"android/25": "phone", "desktop/2.0.1": "PC", "unknown": "PC", "": "PC", "myandroid/1": "PC"} {
+		if got := hostDevice(client); got != device {
+			t.Fatalf("hostDevice(%q) = %q, want %q", client, got, device)
+		}
+	}
+	if got, want := asleepListText("phone"), "Sleeping to save resources on the host's phone.\nJoin to wake it up."; got != want {
+		t.Fatalf("list = %q", got)
+	}
+	if got, want := asleepJoinText("phone"), "This server was sleeping to save resources on the host's phone. It is waking up now: try joining again in about 20 seconds."; got != want {
+		t.Fatalf("join = %q", got)
+	}
+}
+
+func TestAsleepAndroidHostIsListedAsAPhone(t *testing.T) {
+	srv, r := newTestServerWithConfig(testConfig())
+	t.Cleanup(srv.Close)
+	ws := dialWS(t, srv)
+	t.Cleanup(func() { ws.Close() })
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_asleepphone1234567", Client: "android/25"})
+	portMsg := readMsg(t, ws)
+	if portMsg.Type != "port" {
+		t.Fatalf("expected port, got %+v", portMsg)
+	}
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	r.mu.Lock()
+	c := r.clients[clientIDFor("vp_asleepphone1234567")]
+	r.mu.Unlock()
+	waitAsleep(t, c, true)
+
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", portMsg.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte{0xFE, 0x01})
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	reply, _ := io.ReadAll(conn)
+	var units []uint16
+	for i := 3; i+1 < len(reply); i += 2 {
+		units = append(units, uint16(reply[i])<<8|uint16(reply[i+1]))
+	}
+	if got := string(utf16.Decode(units)); got != asleepListText("phone") {
+		t.Fatalf("legacy reply = %q", got)
 	}
 }

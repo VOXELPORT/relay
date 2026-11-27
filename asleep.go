@@ -16,16 +16,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strings"
 	"time"
 )
 
 const (
-	// asleepListText is what the server list shows for a sleeping server (it must fit two short MOTD lines).
-	// Looking does not wake it.
-	asleepListText = "Sleeping to save resources on the host's PC.\nJoin to wake it up."
-	// asleepJoinText is what a player is told after a join attempt, which does wake it.
-	asleepJoinText = "This server was sleeping to save resources on the host's PC. It is waking up now: try joining again in about 20 seconds."
-
 	// asleepHandshakeReadTimeout bounds how long a connection may take to send its Handshake. A real
 	// client sends it immediately; a silent or slow connection is closed as noise when this passes.
 	asleepHandshakeReadTimeout = 3 * time.Second
@@ -38,6 +33,25 @@ const (
 	// address (at most 765 UTF-8 bytes); modded clients append short markers ("\x00FML3\x00").
 	maxAsleepHandshakeLen = 1024
 )
+
+// hostDevice is what a sleeping server's players are told it runs on, from the name the host's app registered with.
+func hostDevice(client string) string {
+	if strings.HasPrefix(client, "android/") {
+		return "phone"
+	}
+	return "PC"
+}
+
+// asleepListText is what the server list shows for a sleeping server (it must fit two short MOTD lines).
+// Looking does not wake it.
+func asleepListText(device string) string {
+	return "Sleeping to save resources on the host's " + device + ".\nJoin to wake it up."
+}
+
+// asleepJoinText is what a player is told after a join attempt, which does wake it.
+func asleepJoinText(device string) string {
+	return "This server was sleeping to save resources on the host's " + device + ". It is waking up now: try joining again in about 20 seconds."
+}
 
 type joinIntent int
 
@@ -171,13 +185,13 @@ func (c *client) rejectWhileAsleep(pc *playerConn, host string) {
 	intent := readJoinIntent(conn)
 	switch intent {
 	case intentLegacyPing:
-		writeLegacyDisconnect(conn, asleepListText)
+		writeLegacyDisconnect(conn, asleepListText(c.device))
 	case intentStatus:
 		conn.SetWriteDeadline(time.Now().Add(asleepReplyWriteTimeout))
-		conn.Write(statusResponsePacket(asleepListText))
+		conn.Write(statusResponsePacket(asleepListText(c.device)))
 	case intentLogin:
 		conn.SetWriteDeadline(time.Now().Add(asleepReplyWriteTimeout))
-		conn.Write(loginDisconnectPacket(asleepJoinText))
+		conn.Write(loginDisconnectPacket(asleepJoinText(c.device)))
 	default:
 		return // noise: no reply, no wake
 	}

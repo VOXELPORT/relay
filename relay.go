@@ -292,6 +292,7 @@ type client struct {
 	bedrockLn   net.Listener // separate TCP signaling listener, only for an opted-in host
 	bedrockPort int          // TCP and UDP share this separate permanent endpoint
 	rel         *relay       // back-reference so send() can self-terminate on a broken control channel
+	device      string       // what the host runs on, for the texts shown while it is asleep (hostDevice)
 
 	mu        sync.Mutex
 	players   map[string]*playerConn
@@ -1099,6 +1100,7 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		publicPort: port,
 		ln:         ln,
 		rel:        r,
+		device:     hostDevice(clientName),
 		players:    make(map[string]*playerConn),
 		ipCounts:   make(map[string]int),
 		blocked:    make(map[string]bool),
