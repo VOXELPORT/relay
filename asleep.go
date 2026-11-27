@@ -20,8 +20,11 @@ import (
 )
 
 const (
-	// asleepReason is what a player sees when they try to reach a sleeping server.
-	asleepReason = "This server is waking up. Try joining again in about 20 seconds."
+	// asleepListText is what the server list shows for a sleeping server (it must fit two short MOTD lines).
+	// Looking does not wake it.
+	asleepListText = "Sleeping to save resources on the host's PC.\nJoin to wake it up."
+	// asleepJoinText is what a player is told after a join attempt, which does wake it.
+	asleepJoinText = "This server was sleeping to save resources on the host's PC. It is waking up now: try joining again in about 20 seconds."
 
 	// asleepHandshakeReadTimeout bounds how long a connection may take to send its Handshake. A real
 	// client sends it immediately; a silent or slow connection is closed as noise when this passes.
@@ -168,13 +171,13 @@ func (c *client) rejectWhileAsleep(pc *playerConn, host string) {
 	intent := readJoinIntent(conn)
 	switch intent {
 	case intentLegacyPing:
-		writeLegacyDisconnect(conn, asleepReason)
+		writeLegacyDisconnect(conn, asleepListText)
 	case intentStatus:
 		conn.SetWriteDeadline(time.Now().Add(asleepReplyWriteTimeout))
-		conn.Write(statusResponsePacket(asleepReason))
+		conn.Write(statusResponsePacket(asleepListText))
 	case intentLogin:
 		conn.SetWriteDeadline(time.Now().Add(asleepReplyWriteTimeout))
-		conn.Write(loginDisconnectPacket(asleepReason))
+		conn.Write(loginDisconnectPacket(asleepJoinText))
 	default:
 		return // noise: no reply, no wake
 	}

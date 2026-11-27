@@ -78,6 +78,8 @@ type Msg struct {
 	// Bin asks for (in register) and confirms (in port) protocol v2: payloads as binary frames. Older clients never send
 	// it and ignore it in port, so they keep getting JSON.
 	Bin int `json:"bin,omitempty"`
+	// Sleep says (in port) that this relay answers for a sleeping server and asks the host to wake it (asleep.go).
+	Sleep bool `json:"sleep,omitempty"`
 }
 
 // tokenPattern accepts the auto-generated device tokens produced by the mod/app.
@@ -1153,7 +1155,7 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 
 	r.regSerialize.Unlock()
 
-	portReply := Msg{Type: "port", Port: port, Rank: r.supporterRank(clientID, "")}
+	portReply := Msg{Type: "port", Port: port, Rank: r.supporterRank(clientID, ""), Sleep: true}
 	portReply.BedrockPort = c.bedrockPort
 	portReply.VoicePort = c.voicePort
 	if c.bin {

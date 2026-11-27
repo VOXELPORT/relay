@@ -14,8 +14,11 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// The reason every rejected-while-asleep reply carries (Login Disconnect, Status MOTD, legacy kick).
-const wantAsleepReason = "This server is waking up. Try joining again in about 20 seconds."
+// What the server list shows for a sleeping server (Status MOTD, legacy kick), and what a join attempt is told.
+const (
+	wantAsleepListText = "Sleeping to save resources on the host's PC.\nJoin to wake it up."
+	wantAsleepJoinText = "This server was sleeping to save resources on the host's PC. It is waking up now: try joining again in about 20 seconds."
+)
 
 // mcHandshake builds a modern (1.7+) serverbound Handshake packet exactly as a real client sends it:
 // VarInt length, VarInt id 0x00, VarInt protocol version, string address, u16 port, VarInt next_state.
@@ -153,7 +156,7 @@ func dialPort(t *testing.T, port int) net.Conn {
 // (The Login / join-attempt case is TestConnectingWhileAsleepGetsDisconnectedAndTriggersWake in relay_test.go.)
 
 // A server-list refresh (Handshake with next_state=1, then Status Request) gets a Status Response
-// whose MOTD is the wake-up text, and does NOT wake the server.
+// whose MOTD says the server is sleeping, and does NOT wake the server.
 func TestAsleepStatusPingGetsStatusResponseWithoutWake(t *testing.T) {
 	_, ws, _, port := asleepTunnel(t, "vp_asleepstatus123456")
 	p := dialPort(t, port)
@@ -185,8 +188,8 @@ func TestAsleepStatusPingGetsStatusResponseWithoutWake(t *testing.T) {
 	if status.Players.Online != 0 {
 		t.Fatalf("a sleeping server must report 0 players online: %s", body)
 	}
-	if status.Description.Text != wantAsleepReason {
-		t.Fatalf("MOTD = %q, want %q", status.Description.Text, wantAsleepReason)
+	if status.Description.Text != wantAsleepListText {
+		t.Fatalf("MOTD = %q, want %q", status.Description.Text, wantAsleepListText)
 	}
 	expectNoWSMessage(t, ws, 300*time.Millisecond) // no wake, no connect
 }
@@ -211,8 +214,8 @@ func TestAsleepLegacyPingGetsLegacyKickWithoutWake(t *testing.T) {
 	for i := range units {
 		units[i] = uint16(data[3+i*2])<<8 | uint16(data[3+i*2+1])
 	}
-	if got := string(utf16.Decode(units)); got != wantAsleepReason {
-		t.Fatalf("legacy kick reason = %q, want %q", got, wantAsleepReason)
+	if got := string(utf16.Decode(units)); got != wantAsleepListText {
+		t.Fatalf("legacy kick reason = %q, want %q", got, wantAsleepListText)
 	}
 	expectNoWSMessage(t, ws, 300*time.Millisecond)
 }
@@ -526,8 +529,8 @@ func TestReadJoinIntent(t *testing.T) {
 // The reply packets round-trip through the same framing a client decodes.
 func TestAsleepReplyPacketLayouts(t *testing.T) {
 	for name, pkt := range map[string][]byte{
-		"login disconnect": loginDisconnectPacket(wantAsleepReason),
-		"status response":  statusResponsePacket(wantAsleepReason),
+		"login disconnect": loginDisconnectPacket(wantAsleepJoinText),
+		"status response":  statusResponsePacket(wantAsleepListText),
 	} {
 		t.Run(name, func(t *testing.T) {
 			br := bufio.NewReader(bytesReader(pkt))
@@ -561,4 +564,17 @@ func TestAsleepSilentConnectionIsClosedAfterTheHandshakeDeadline(t *testing.T) {
 		t.Fatalf("silent connection closed after %v, want about %v", took, asleepHandshakeReadTimeout)
 	}
 	expectNoWSMessage(t, ws, 300*time.Millisecond)
+}
+
+// The port reply says this relay can wake a sleeping server. Apps only put a server to sleep after hearing it,
+// because on a relay without that nothing would ever wake the server again.
+func TestPortReplyAnnouncesSleepSupport(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_asleepannounce12345"})
+	if m := readMsg(t, ws); m.Type != "port" || !m.Sleep {
+		t.Fatalf("expected a port reply announcing sleep support, got %+v", m)
+	}
 }

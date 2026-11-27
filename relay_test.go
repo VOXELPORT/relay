@@ -1752,8 +1752,8 @@ func TestConnectingWhileAsleepGetsDisconnectedAndTriggersWake(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &reason); err != nil {
 		t.Fatalf("Login Disconnect reason is not a JSON text component: %q: %v", body, err)
 	}
-	if reason.Text != wantAsleepReason {
-		t.Fatalf("reason text = %q, want %q", reason.Text, wantAsleepReason)
+	if reason.Text != wantAsleepJoinText {
+		t.Fatalf("reason text = %q, want %q", reason.Text, wantAsleepJoinText)
 	}
 
 	// The app is told someone wants in.
