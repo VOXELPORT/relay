@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -498,19 +499,49 @@ func (s *sampler) history(rng string) map[string]any {
 	return map[string]any{"range": rng, "points": pts}
 }
 
+// dashboardRelayState is the relay's state as the browser gets it: no player or host addresses, only a player count.
+// It copies what it changes, because the tracker still reads the original snapshot.
+func dashboardRelayState(state map[string]any) map[string]any {
+	if state == nil {
+		return nil
+	}
+	out := maps.Clone(state)
+	tunnels, ok := state["tunnels"].([]any)
+	if !ok {
+		return out
+	}
+	rows := make([]any, 0, len(tunnels))
+	for _, t := range tunnels {
+		row, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		row = maps.Clone(row)
+		players, _ := row["players"].([]any)
+		bedrock, _ := row["udp_sessions"].(float64)
+		row["player_count"] = len(players) + int(bedrock)
+		for _, private := range []string{"source_ip", "players", "host_address"} {
+			delete(row, private)
+		}
+		rows = append(rows, row)
+	}
+	out["tunnels"] = rows
+	return out
+}
+
 func overview(up *upstreams, s *sampler, dl *downloads) map[string]any {
 	s.mu.Lock()
 	out := map[string]any{
 		"now":       time.Now().UnixMilli(),
 		"system":    s.latest,
 		"services":  s.services,
-		"relay":     s.relay,
+		"relay":     dashboardRelayState(s.relay),
 		"relay_err": s.relayErr,
 		"web":       s.web,
 		"web_err":   s.webErr,
 	}
 	if up.relayNA != "" {
-		out["relay_na"], out["relay_na_err"] = s.relayNA, s.relayNAErr
+		out["relay_na"], out["relay_na_err"] = dashboardRelayState(s.relayNA), s.relayNAErr
 		out["na_system"], out["na_system_err"] = s.naSys, s.naSysErr
 		out["region2"] = up.r2
 	}

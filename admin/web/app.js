@@ -312,24 +312,18 @@ function renderTunnels() {
   const down = rs.filter((x) => !x.r);
   $('#ports-line').textContent = rs.filter((x) => x.r).map(({ label, r }) =>
     `${naOn() ? label + ': ' : ''}ports ${r.ports.min}–${r.ports.max} · ${r.ports.used} in use, ${r.ports.max - r.ports.min + 1 - r.ports.used} free`).join(' · ');
-  const warn = down.map((x) => `<tr><td class="empty" colspan="6">Can't reach the ${naOn() ? esc(x.label) + ' ' : ''}relay's operator API: ${esc(x.err)}</td></tr>`).join('');
+  const warn = down.map((x) => `<tr><td class="empty" colspan="5">Can't reach the ${naOn() ? esc(x.label) + ' ' : ''}relay's operator API: ${esc(x.err)}</td></tr>`).join('');
   const rows = rs.filter((x) => x.r).flatMap((x) => x.r.tunnels.map((t) => ({ t, region: x.id, host: x.r.public_host })));
   if (!rows.length) { el.innerHTML = warn + (down.length === rs.length ? '' : '<tr><td class="empty">No servers are public right now.</td></tr>'); return; }
-  el.innerHTML = `<thead><tr><th>Server</th><th>Host IP</th><th class="r">Online for</th><th class="r">Players</th><th class="r">Traffic in / out</th><th class="r">Actions</th></tr></thead><tbody>` + warn +
+  el.innerHTML = `<thead><tr><th>Server</th><th class="r">Online for</th><th class="r">Players</th><th class="r">Traffic in / out</th><th class="r">Actions</th></tr></thead><tbody>` + warn +
     rows.map(({ t, region, host }) => {
       const addr = t.name ? `${t.name}.${host.split('.').slice(1).join('.')}` : `${host}:${t.port}`;
       const title = t.listing?.title;
-      const players = t.players.length + t.udp_sessions;
-      const key = `p:${region}:${t.id}`;
-      const list = t.players.length
-        ? `<details class="players" data-key="${esc(key)}" ${openDetails.has(key) ? 'open' : ''}><summary class="num">${players}</summary><ul class="mono">${t.players.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></details>`
-        : `<span class="num">${players}</span>`;
       return `<tr>
         <td><div><b>${esc(title || addr)}</b>${regionTag(region)}${t.udp ? '<span class="tag">Bedrock</span>' : ''}${t.listing ? '<span class="tag">Listed</span>' : ''}${t.hidden ? '<span class="tag hidden-tag">Hidden</span>' : ''}${t.supporter ? '<span class="tag supporter-tag">Supporter</span>' : ''}</div>
             <div class="muted mono">${esc(title ? addr : `port ${t.port}`)} · id ${esc(t.id)}</div></td>
-        <td class="mono">${esc(t.source_ip)}</td>
         <td class="r">${esc(fmtDur((Date.now() - new Date(t.since)) / 1000))}</td>
-        <td class="r">${list}${t.udp_sessions ? `<div class="muted">${t.udp_sessions} Bedrock</div>` : ''}<div class="muted">peak ${t.peak_players}</div></td>
+        <td class="r"><span class="num">${t.player_count}</span>${t.udp_sessions ? `<div class="muted">${t.udp_sessions} Bedrock</div>` : ''}<div class="muted">peak ${t.peak_players}</div></td>
         <td class="r num">${fmtBytes(t.bytes_in)} / ${fmtBytes(t.bytes_out)}</td>
         <td><div class="actions">
           ${t.listing ? actBtn(t.hidden ? 'unhide' : 'hide', t.id, t.hidden ? 'Unhide' : 'Hide listing', { region }) : ''}
