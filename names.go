@@ -302,7 +302,12 @@ func (s *nameStore) saveLocked() error {
 		return err
 	}
 	suffix := make([]byte, 4)
-	rand.Read(suffix)
+	if _, err := rand.Read(suffix); err != nil {
+		// Fallback to a time-based suffix if crypto/rand fails (extremely rare).
+		for i := range suffix {
+			suffix[i] = byte(time.Now().UnixNano() >> (i * 8))
+		}
+	}
 	tmp := filepath.Join(filepath.Dir(s.path), fmt.Sprintf(".%s.%x.tmp", filepath.Base(s.path), suffix))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err

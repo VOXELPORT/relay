@@ -294,6 +294,7 @@ type adminAction struct {
 	Action string `json:"action"` // kick | ban | unban | hide | unhide | supporter | unsupporter | grant_name | release_name | notice | clear_notice
 	ID     string `json:"id"`     // client-ID prefix (kick, ban, unban, hide, unhide, supporter, unsupporter, grant_name, release_name)
 	Name   string `json:"name"`   // or a custom-address name (hide, unhide, supporter, unsupporter); the short name to give (grant_name)
+	Rank   string `json:"rank"`   // rank to assign (supporter, supporter_plus); accepted by the set_rank handler
 
 	Message string `json:"message"` // notice: what to tell every host ("The relay restarts in 10 minutes.")
 	Minutes int    `json:"minutes"` // notice: how many minutes until it happens (0 = just information)
@@ -367,6 +368,24 @@ func (r *relay) adminDo(a adminAction) error {
 			return err
 		}
 		log.Printf("[admin] %s %s", a.Action, entry)
+	case "set_rank":
+		if r.ranks == nil {
+			return errors.New("ranks need -data-dir")
+		}
+		if id == "" {
+			return errors.New("missing id")
+		}
+		if a.Rank == "" {
+			return errors.New("missing rank")
+		}
+		full := r.fullClientID(id)
+		if full == "" {
+			return errors.New("no host with that id")
+		}
+		if err := r.ranks.set(full, a.Rank); err != nil {
+			return err
+		}
+		log.Printf("[admin] set_rank %s → %s", full[:8], a.Rank)
 	case "grant_name":
 		// Gives a supporter a 1–2 character address (replacing any address they have now).
 		if r.names == nil {

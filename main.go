@@ -187,6 +187,9 @@ func main() {
 	go func() {
 		log.Printf("VoxelPort relay listening on %s, ports %d-%d (per IPv4: %d tunnels, %d players/tunnel, %d registrations/min; per IPv6 /64: %d, %d, %d)",
 			*listen, *minPort, *maxPort, *maxTunnelsPerIP, *maxPlayersPerIP, *regLimitIP, *maxTunnelsPerIP6, *maxPlayersPerIP6, *regLimitIP6)
+		if *cert == "" {
+			log.Printf("WARNING: no TLS certificate configured — device tokens and game traffic travel unencrypted. Pass -tls-cert and -tls-key to enable.")
+		}
 		if *cert != "" {
 			serveErr <- srv.ListenAndServeTLS(*cert, *key)
 		} else {

@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -426,6 +427,11 @@ type relay struct {
 	directRetry   time.Duration
 	directCleanup time.Duration
 	directWG      sync.WaitGroup // Direct mode work running in the background (waited for in tests)
+
+	// Background goroutine control.
+	done     chan struct{}
+	doneOnce sync.Once
+	sweepTk  *time.Ticker // sticky-port sweep; stopped in shutdown
 }
 
 // operatorNotice is an announcement the operator sent to every host: "relay restarting in 10 minutes".
@@ -573,7 +579,25 @@ type stickyPortInfo struct {
 }
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin:     func(*http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool {
+		// Always allow loopback (local testing, Caddy on the same host).
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if host == "127.0.0.1" || host == "::1" {
+			return true
+		}
+		// Otherwise require the Origin header to match our own host, so a
+		// random webpage cannot open a WebSocket to the relay. The token
+		// gate (-token-secret) is the real auth layer; this is defense in depth.
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return u.Host == r.Host
+	},
 	ReadBufferSize:  64 * 1024,
 	WriteBufferSize: 64 * 1024,
 }
@@ -656,6 +680,7 @@ func newRelay(cfg relayConfig) *relay {
 		hidden:                 cfg.Hidden,
 		supporters:             cfg.Supporters,
 		startedAt:              time.Now(),
+		done:                   make(chan struct{}),
 	}
 	if r.publicHost == "" {
 		r.publicHost = "localhost"
@@ -679,8 +704,16 @@ func newRelay(cfg relayConfig) *relay {
 }
 
 func (r *relay) sweepLoop() {
-	for range time.Tick(stickyPortSweepTick) {
-		r.sweepStalePorts()
+	tk := time.NewTicker(stickyPortSweepTick)
+	r.sweepTk = tk
+	defer tk.Stop()
+	for {
+		select {
+		case <-tk.C:
+			r.sweepStalePorts()
+		case <-r.done:
+			return
+		}
 	}
 }
 
@@ -870,16 +903,33 @@ type regLimiter struct {
 	attempts map[string][]time.Time // limitKey -> attempt times within the window
 	max4     int                    // attempts per window for an IPv4 address
 	max6     int                    // ...for an IPv6 /64
+	tk       *time.Ticker
+	done     chan struct{}
 }
 
 func newRegLimiter(max4, max6 int) *regLimiter {
-	l := &regLimiter{attempts: make(map[string][]time.Time), max4: max4, max6: max6}
+	l := &regLimiter{attempts: make(map[string][]time.Time), max4: max4, max6: max6, done: make(chan struct{})}
+	l.tk = time.NewTicker(regLimitWindow)
 	go func() {
-		for range time.Tick(regLimitWindow) {
-			l.sweep()
+		for {
+			select {
+			case <-l.tk.C:
+				l.sweep()
+			case <-l.done:
+				return
+			}
 		}
 	}()
 	return l
+}
+
+// stop cancels the background sweep goroutine.
+func (l *regLimiter) stop() {
+	if l == nil {
+		return
+	}
+	l.tk.Stop()
+	close(l.done)
 }
 
 // allow reports whether ip may attempt another registration now, recording
@@ -1159,11 +1209,11 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 	case old != nil:
 		// The host reconnected while its previous connection still looked alive: the old one had
 		// silently died (a network blip on the host's side) and was replaced.
-		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s replaced-a-dead-connection", clientID[:8], port, clientName, route)
+		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s ip=%s replaced-a-dead-connection", clientID[:8], port, clientName, route, limitKey(ip))
 	case cameBack > 0:
-		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s back-after=%s", clientID[:8], port, clientName, route, cameBack)
+		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s ip=%s back-after=%s", clientID[:8], port, clientName, route, limitKey(ip), cameBack)
 	default:
-		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s", clientID[:8], port, clientName, route)
+		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s ip=%s", clientID[:8], port, clientName, route, limitKey(ip))
 	}
 
 	if udpErr != nil {
@@ -1224,10 +1274,13 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		}
 		// Durable per-session usage record (retained in journald/syslog — parse for billing).
 		// ended= says why it ended (see the end* codes), client= and route= say what connected.
-		log.Printf("[usage] token=%s port=%d uptime=%s conns=%d peak_players=%d in=%s out=%s ended=%s client=%s route=%s",
+		// ip= is the same grouping key the per-IP tunnel limit uses (limitKey), so two sessions
+		// sharing an ip= are the same network for that limit's purposes, not necessarily the same
+		// device — useful for spotting one person hosting multiple "free" servers at once.
+		log.Printf("[usage] token=%s port=%d uptime=%s conns=%d peak_players=%d in=%s out=%s ended=%s client=%s route=%s ip=%s",
 			clientID[:8], port, time.Since(c.startedAt).Round(time.Second),
 			c.totalConns.Load(), peak, formatBytes(c.bytesIn.Load()), formatBytes(c.bytesOut.Load()),
-			c.endReason(), c.name, c.route)
+			c.endReason(), c.name, c.route, limitKey(c.sourceIP))
 	}()
 
 	for {
@@ -1583,12 +1636,23 @@ func (r *relay) apiStatus(w http.ResponseWriter, req *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
+// closeDone signals all background goroutines to stop. Safe to call multiple times.
+func (r *relay) closeDone() {
+	r.doneOnce.Do(func() { close(r.done) })
+}
+
 // shutdown closes every active tunnel — its listener, all player
 // connections, and its control WebSocket. Used for graceful shutdown: this
 // unblocks every handleWS goroutine's blocked ws.ReadMessage() call so the
 // HTTP server's own Shutdown can complete promptly instead of waiting for
 // handlers that would otherwise run for the lifetime of the process.
 func (r *relay) shutdown() {
+	// Signal all background goroutines to stop.
+	r.closeDone()
+	r.regLimiter.stop()
+	if r.sweepTk != nil {
+		r.sweepTk.Stop()
+	}
 	r.mu.Lock()
 	clients := make([]*client, 0, len(r.clients))
 	for _, c := range r.clients {

@@ -323,7 +323,10 @@ func (r *relay) handleJoin(w http.ResponseWriter, req *http.Request) {
 	}
 
 	idBytes := make([]byte, 8)
-	rand.Read(idBytes)
+	if _, err := rand.Read(idBytes); err != nil {
+		sendJoinErr(ws, "Failed to generate a connection ID. Please try again.")
+		return
+	}
 	j := &joiner{id: hex.EncodeToString(idBytes), ws: ws}
 	host.mu.Lock()
 	if host.peers == nil || len(host.peers) >= maxPeersPerHost || host.isClosed() {

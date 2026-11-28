@@ -26,6 +26,7 @@ import (
 const (
 	frameTCP       byte = 0x01
 	frameUDP       byte = 0x02
+	frameVoiceUDP  byte = 0x03 // Supporter Plus voice chat (relay-voice-bedrock branch)
 	frameHeaderLen      = 17
 
 	// A malformed binary frame is logged at most this often per tunnel, so a broken or hostile host can't fill the log.
