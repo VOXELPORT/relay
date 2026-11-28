@@ -83,6 +83,8 @@ func main() {
 	var join *joinHub
 	var hidden *hiddenList
 	var supporters *supporterList
+	var ports *portStore
+	var ranks *rankStore
 	if *dataDir != "" {
 		hidden = newHiddenList(filepath.Join(*dataDir, "hidden.txt"))
 		supporters = newHiddenList(filepath.Join(*dataDir, "supporters.txt"))
@@ -94,6 +96,19 @@ func main() {
 			log.Printf("custom addresses ENABLED under *.%s", *dnsZone)
 		} else {
 			log.Printf("custom addresses disabled: CF_DNS_API_TOKEN is not set")
+		}
+		// Durable ownership for a host's own Bedrock/voice ports (so a reconnecting host keeps
+		// the same ones), and supporter rank lookups (gates Supporter Plus voice chat). Without
+		// -data-dir, Bedrock/voice are simply unavailable (startBedrock/startVoice refuse
+		// cleanly) and everyone reads as "free" tier — the same degrade-gracefully shape as
+		// custom addresses just above.
+		ports, err = loadPortStore(filepath.Join(*dataDir, "ports.json"), *minPort, *maxPort, reserved)
+		if err != nil {
+			log.Fatalf("Bedrock/voice ports: %v", err)
+		}
+		ranks, err = loadRankStore(filepath.Join(*dataDir, "ranks.json"))
+		if err != nil {
+			log.Fatalf("supporter ranks: %v", err)
 		}
 	}
 
@@ -119,6 +134,8 @@ func main() {
 		PublicHost:             *publicHost,
 		Hidden:                 hidden,
 		Supporters:             supporters,
+		Ports:                  ports,
+		Ranks:                  ranks,
 
 		NamePortGrace:           *namePortGrace,
 		MaxReservedPortFraction: *maxReservedFraction,

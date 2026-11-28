@@ -13,12 +13,12 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gorilla/websocket"
 )
@@ -78,6 +78,8 @@ type Msg struct {
 	// Bin asks for (in register) and confirms (in port) protocol v2: payloads as binary frames. Older clients never send
 	// it and ignore it in port, so they keep getting JSON.
 	Bin int `json:"bin,omitempty"`
+	// Sleep says (in port) that this relay answers for a sleeping server and asks the host to wake it (asleep.go).
+	Sleep bool `json:"sleep,omitempty"`
 }
 
 // tokenPattern accepts the auto-generated device tokens produced by the mod/app.
@@ -290,6 +292,7 @@ type client struct {
 	bedrockLn   net.Listener // separate TCP signaling listener, only for an opted-in host
 	bedrockPort int          // TCP and UDP share this separate permanent endpoint
 	rel         *relay       // back-reference so send() can self-terminate on a broken control channel
+	device      string       // what the host runs on, for the texts shown while it is asleep (hostDevice)
 
 	mu        sync.Mutex
 	players   map[string]*playerConn
@@ -307,8 +310,10 @@ type client struct {
 	voicePort int
 	bin       bool // protocol v2: payloads travel as binary frames (set before the tunnel is published, never changed)
 
-	badFrameAt atomic.Int64 // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
-	listing    *Listing     // public server-list entry, nil unless the host opted in (guarded by mu)
+	badFrameAt    atomic.Int64   // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
+	listing       *Listing       // public server-list entry, nil unless the host opted in (guarded by mu)
+	asleep        bool           // host told us its local server is idle/stopped (guarded by mu); used to reject joiners with a "waking up" message
+	asleepPending map[string]int // limitKey(source IP) -> rejections currently in flight while asleep (guarded by mu); bounds asleep.go's hold time the same way ipCounts bounds a live player
 
 	name  string // app and version the host reported (cleaned), for the log only
 	route string // "direct" (the relay's own TLS listener) or "tunnel" (behind Cloudflare Tunnel or a proxy)
@@ -579,25 +584,9 @@ type stickyPortInfo struct {
 }
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		// Always allow loopback (local testing, Caddy on the same host).
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if host == "127.0.0.1" || host == "::1" {
-			return true
-		}
-		// Otherwise require the Origin header to match our own host, so a
-		// random webpage cannot open a WebSocket to the relay. The token
-		// gate (-token-secret) is the real auth layer; this is defense in depth.
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return false
-		}
-		u, err := url.Parse(origin)
-		if err != nil {
-			return false
-		}
-		return u.Host == r.Host
-	},
+	// Hosts are apps (desktop, Android, the mod), not web pages, and send no Origin header, so none may be required.
+	// The device token is what authenticates a host. See origin_test.go.
+	CheckOrigin:     func(*http.Request) bool { return true },
 	ReadBufferSize:  64 * 1024,
 	WriteBufferSize: 64 * 1024,
 }
@@ -1144,6 +1133,7 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		publicPort: port,
 		ln:         ln,
 		rel:        r,
+		device:     hostDevice(clientName),
 		players:    make(map[string]*playerConn),
 		ipCounts:   make(map[string]int),
 		blocked:    make(map[string]bool),
@@ -1177,6 +1167,11 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 	}
 	var voiceErr error
 	if reg.Voice || (reg.VoiceAuto && r.hasVoice(clientID)) {
+		// An explicit "voice" ask always calls startVoice, so an ineligible host gets a clear
+		// voice_error back (startVoice itself checks hasVoice and reports why). "voice_auto" is
+		// a silent, best-effort try: only attempted when the rank is already known to qualify,
+		// so an ineligible host simply gets no voice port and no error, exactly as if it had
+		// not asked at all.
 		voiceErr = c.startVoice()
 	}
 
@@ -1195,7 +1190,7 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 
 	r.regSerialize.Unlock()
 
-	portReply := Msg{Type: "port", Port: port, Rank: r.supporterRank(clientID, "")}
+	portReply := Msg{Type: "port", Port: port, Rank: r.supporterRank(clientID, ""), Sleep: true}
 	portReply.BedrockPort = c.bedrockPort
 	portReply.VoicePort = c.voicePort
 	if c.bin {
@@ -1209,11 +1204,11 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 	case old != nil:
 		// The host reconnected while its previous connection still looked alive: the old one had
 		// silently died (a network blip on the host's side) and was replaced.
-		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s ip=%s replaced-a-dead-connection", clientID[:8], port, clientName, route, limitKey(ip))
+		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s replaced-a-dead-connection", clientID[:8], port, clientName, route)
 	case cameBack > 0:
-		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s ip=%s back-after=%s", clientID[:8], port, clientName, route, limitKey(ip), cameBack)
+		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s back-after=%s", clientID[:8], port, clientName, route, cameBack)
 	default:
-		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s ip=%s", clientID[:8], port, clientName, route, limitKey(ip))
+		log.Printf("[relay] tunnel up: token %s… -> public port %d client=%s route=%s", clientID[:8], port, clientName, route)
 	}
 
 	if udpErr != nil {
@@ -1274,13 +1269,10 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		}
 		// Durable per-session usage record (retained in journald/syslog — parse for billing).
 		// ended= says why it ended (see the end* codes), client= and route= say what connected.
-		// ip= is the same grouping key the per-IP tunnel limit uses (limitKey), so two sessions
-		// sharing an ip= are the same network for that limit's purposes, not necessarily the same
-		// device — useful for spotting one person hosting multiple "free" servers at once.
-		log.Printf("[usage] token=%s port=%d uptime=%s conns=%d peak_players=%d in=%s out=%s ended=%s client=%s route=%s ip=%s",
+		log.Printf("[usage] token=%s port=%d uptime=%s conns=%d peak_players=%d in=%s out=%s ended=%s client=%s route=%s",
 			clientID[:8], port, time.Since(c.startedAt).Round(time.Second),
 			c.totalConns.Load(), peak, formatBytes(c.bytesIn.Load()), formatBytes(c.bytesOut.Load()),
-			c.endReason(), c.name, c.route, limitKey(c.sourceIP))
+			c.endReason(), c.name, c.route)
 	}()
 
 	for {
@@ -1375,6 +1367,16 @@ func (r *relay) handleClientMsg(c *client, m Msg) {
 			r.refreshDirect(c)
 		}()
 
+	case "asleep":
+		c.mu.Lock()
+		c.asleep = true
+		c.mu.Unlock()
+
+	case "awake":
+		c.mu.Lock()
+		c.asleep = false
+		c.mu.Unlock()
+
 	case "p2p", "p2p_rotate", "peer_signal", "peer_close":
 		// Join codes: a host lets players connect to it peer-to-peer (join.go).
 		r.handleHostP2P(c, m)
@@ -1443,20 +1445,68 @@ func (c *client) deliverToPlayer(id string, payload []byte) bool {
 // admitPlayer registers a new player on the tunnel if the caps allow it: the tunnel-wide cap, and the per-source cap, where
 // a source is a limitKey (an IPv4 address, or an IPv6 /64 — one household, however many addresses it uses). Check and insert
 // are one critical section, so concurrent connections can't all see room and overrun the cap together.
-func (c *client) admitPlayer(id string, pc *playerConn, host string) bool {
+//
+// A sleeping tunnel (see asleep.go) still applies every cap and block first, but then admits nothing: it
+// returns admitAsleep without inserting the player or touching ipCounts/peakPlayers, so a rejected attempt
+// never shows up in the tunnel's accounting and there is no slot to give back. Because nothing is counted
+// there, the normal caps above would never see a sleeping tunnel's concurrent rejections as "full" — a
+// rejection now holds the connection for a few seconds (asleep.go), so without a cap of its own a single
+// source could keep an unbounded number of connections open against a sleeping tunnel. asleepPending is
+// that cap: a per-source count of rejections currently in flight, checked and incremented here, decremented
+// by rejectWhileAsleep once it's done with the connection.
+func (c *client) admitPlayer(id string, pc *playerConn, host string) admission {
 	key := limitKey(host)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.isClosed() || (pc.bedrock && c.bedrockLn == nil) || c.blocked[host] || len(c.players) >= maxPlayersPerTunnel || c.ipCounts[key] >= c.rel.playerLimit(key) {
-		return false
+		return admitRefused
+	}
+	if c.asleep {
+		if c.totalAsleepPendingLocked() >= maxPlayersPerTunnel || c.asleepPending[key] >= c.rel.playerLimit(key) {
+			return admitRefused
+		}
+		if c.asleepPending == nil {
+			c.asleepPending = map[string]int{}
+		}
+		c.asleepPending[key]++
+		return admitAsleep
 	}
 	c.players[id] = pc
 	c.ipCounts[key]++
 	if players := c.gamePlayerCountLocked(); players > c.peakPlayers {
 		c.peakPlayers = players
 	}
-	return true
+	return admitted
 }
+
+// totalAsleepPendingLocked sums every source's in-flight rejection count, for the tunnel-wide cap. Call with c.mu held.
+func (c *client) totalAsleepPendingLocked() int {
+	total := 0
+	for _, n := range c.asleepPending {
+		total += n
+	}
+	return total
+}
+
+// releaseAsleepPending gives back a source's in-flight rejection slot once rejectWhileAsleep is done with
+// the connection.
+func (c *client) releaseAsleepPending(host string) {
+	key := limitKey(host)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.asleepPending[key] > 0 {
+		c.asleepPending[key]--
+	}
+}
+
+// admission is admitPlayer's answer for one new connection.
+type admission int
+
+const (
+	admitted     admission = iota // registered on the tunnel: bridge it
+	admitRefused                  // over a cap, blocked, or the tunnel is closing: just close it
+	admitAsleep                   // within the caps, but the host's server is asleep: rejectWhileAsleep
+)
 
 // Call with c.mu held. Signaling connections still consume admission slots.
 func (c *client) gamePlayerCountLocked() int {
@@ -1480,6 +1530,26 @@ func (r *relay) handlePlayer(c *client, conn net.Conn) {
 	r.handleTCP(c, conn, false)
 }
 
+// writeLegacyDisconnect sends a pre-login ("legacy") Minecraft disconnect packet: kind byte 0xFF, then the reason string
+// as a big-endian uint16 length (in UTF-16 code units) followed by the reason encoded as big-endian UTF-16BE. It is
+// only meaningful as the answer to a legacy (pre-1.7) client's 0xFE server-list ping; a 1.7+ client reads an
+// unsolicited 0xFF as a malformed packet, so rejectWhileAsleep (asleep.go) sends it only after reading a 0xFE.
+// The write is deadline-bounded so a stalled player socket can't hang the relay goroutine handling it.
+func writeLegacyDisconnect(conn net.Conn, reason string) error {
+	units := utf16.Encode([]rune(reason))
+	buf := make([]byte, 3+len(units)*2)
+	buf[0] = 0xFF
+	buf[1] = byte(len(units) >> 8)
+	buf[2] = byte(len(units))
+	for i, u := range units {
+		buf[3+i*2] = byte(u >> 8)
+		buf[3+i*2+1] = byte(u)
+	}
+	conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, err := conn.Write(buf)
+	return err
+}
+
 func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 
@@ -1497,8 +1567,13 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	// caps and then inserting in two separate locked sections would let many
 	// concurrent connections all observe room below the limit before any of
 	// them actually claims a slot, letting the real count run over the cap.
-	if !c.admitPlayer(id, pc, host) {
+	switch c.admitPlayer(id, pc, host) {
+	case admitRefused:
 		pc.close()
+		return
+	case admitAsleep:
+		// Never bridged and never counted: answer it ourselves (no "connect" to the host) and close.
+		c.rejectWhileAsleep(pc, host)
 		return
 	}
 	if !bedrock {

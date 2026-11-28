@@ -346,7 +346,7 @@ func testClient(max4, max6 int) *client {
 }
 
 func admit(c *client, id, host string) bool {
-	return c.admitPlayer(id, &playerConn{conn: fakeAddrConn{addr: host}}, host)
+	return c.admitPlayer(id, &playerConn{conn: fakeAddrConn{addr: host}}, host) == admitted
 }
 
 func TestL2_ManyAddressesInOneIPv6PrefixShareTheirPlayerAllowance(t *testing.T) {

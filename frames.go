@@ -14,7 +14,7 @@ import (
 // bandwidth and CPU than the bytes themselves. A host that sends "bin": 1 in its register frame, and gets "bin": 1 back
 // in the port frame, switches both directions to binary WebSocket messages for TCP and UDP payloads:
 //
-//	byte 0       kind: 0x01 TCP data, 0x02 UDP datagram
+//	byte 0       kind: 0x01 TCP data, 0x02 UDP datagram (legacy Java-port or Bedrock), 0x03 voice UDP datagram
 //	bytes 1–16   connection id: the 16 raw bytes of the 32-character hex id the relay hands out
 //	bytes 17…    the payload
 //
@@ -115,6 +115,13 @@ func (r *relay) handleBinary(c *client, data []byte) {
 		}
 		if !c.deliverUDP(id, payload) {
 			c.noteBadFrame("unknown session, or a datagram that is too big")
+		}
+	case frameVoiceUDP:
+		if len(payload) == 0 {
+			return
+		}
+		if !c.deliverVoiceUDP(id, payload) {
+			c.noteBadFrame("unknown voice session, or a datagram that is too big")
 		}
 	default:
 		c.noteBadFrame("unknown kind")

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gorilla/websocket"
 )
@@ -241,6 +242,80 @@ func TestReconnectKeepsStickyPort(t *testing.T) {
 	}
 	if second.Port != first.Port {
 		t.Fatalf("sticky port not preserved on reconnect: first=%d second=%d", first.Port, second.Port)
+	}
+}
+
+func TestAsleepMessageSetsFlagAndAwakeClearsIt(t *testing.T) {
+	srv, r := newTestServerWithConfig(testConfig())
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_sleeptoken1234567"})
+	readMsg(t, ws) // port
+
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond) // handleClientMsg runs on the read goroutine
+	r.mu.Lock()
+	c := r.clients[clientIDFor("vp_sleeptoken1234567")]
+	r.mu.Unlock()
+	c.mu.Lock() // asleep is guarded by c.mu (the writer in handleClientMsg holds c.mu, not r.mu)
+	asleep := c.asleep
+	c.mu.Unlock()
+	if !asleep {
+		t.Fatal("expected asleep to be set")
+	}
+
+	writeMsg(t, ws, Msg{Type: "awake"})
+	time.Sleep(50 * time.Millisecond)
+	c.mu.Lock()
+	asleep = c.asleep
+	c.mu.Unlock()
+	if asleep {
+		t.Fatal("expected asleep to be cleared")
+	}
+}
+
+// An "asleep" before "register" hits the same first-frame-must-be-register gate as any other
+// non-register message (pre-existing relay.go behavior, not specific to "asleep"): the connection
+// is closed, never reaching handleClientMsg's new case at all. This pins that the relay does not
+// crash or panic on this message's new Type going through that existing, unrelated gate.
+func TestAsleepBeforeRegisterHitsTheExistingRegisterGate(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "asleep"}) // no register yet
+	errMsg := readMsg(t, ws)
+	if errMsg.Type != "error" || errMsg.Message != "expected register frame" {
+		t.Fatalf("expected the existing register-gate rejection, got %+v", errMsg)
+	}
+}
+
+func TestReconnectStartsNotAsleepEvenIfPriorConnectionSleptIt(t *testing.T) {
+	srv, r := newTestServerWithConfig(testConfig())
+	defer srv.Close()
+	token := "vp_resleeptoken123456"
+
+	ws1 := dialWS(t, srv)
+	writeMsg(t, ws1, Msg{Type: "register", Token: token})
+	readMsg(t, ws1)
+	writeMsg(t, ws1, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+	ws1.Close()
+
+	ws2 := dialWS(t, srv)
+	defer ws2.Close()
+	writeMsg(t, ws2, Msg{Type: "register", Token: token})
+	readMsg(t, ws2)
+	time.Sleep(50 * time.Millisecond)
+	r.mu.Lock()
+	c := r.clients[clientIDFor(token)]
+	r.mu.Unlock()
+	c.mu.Lock() // asleep is guarded by c.mu, not r.mu
+	asleep := c.asleep
+	c.mu.Unlock()
+	if asleep {
+		t.Fatal("a fresh registration must not start asleep")
 	}
 }
 
@@ -1625,5 +1700,129 @@ func TestHostCloseFlushesPendingData(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+func TestLegacyDisconnectByteLayout(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	go func() { writeLegacyDisconnect(server, "hello") }()
+	buf := make([]byte, 64)
+	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	data := buf[:n]
+	if data[0] != 0xFF {
+		t.Fatalf("expected kind byte 0xFF, got %#x", data[0])
+	}
+	// A length-prefixed (big-endian uint16, UTF-16BE code units) string follows.
+	strLen := int(data[1])<<8 | int(data[2])
+	if strLen != len("hello") {
+		t.Fatalf("expected string length %d, got %d", len("hello"), strLen)
+	}
+	raw := data[3 : 3+strLen*2]
+	decoded := make([]uint16, strLen)
+	for i := range decoded {
+		decoded[i] = uint16(raw[i*2])<<8 | uint16(raw[i*2+1])
+	}
+	got := string(utf16.Decode(decoded))
+	if got != "hello" {
+		t.Fatalf("expected %q, got %q", "hello", got)
+	}
+}
+
+// A real join attempt (Handshake with next_state=2, then Login Start) gets a Login Disconnect
+// carrying the wake-up reason as a JSON text component — not the legacy 0xFF kick, which a 1.7+
+// client reads as a malformed packet — and the app is told to wake. It is never bridged.
+func TestConnectingWhileAsleepGetsDisconnectedAndTriggersWake(t *testing.T) {
+	_, ws, _, port := asleepTunnel(t, "vp_asleeptoken1234567")
+	player := dialPort(t, port)
+	player.Write(append(mcHandshake(2), mcLoginStart("Steve")...))
+
+	// The player is disconnected with a readable reason, then the connection closes.
+	id, body := readMCStringPacket(t, player)
+	if id != 0x00 {
+		t.Fatalf("expected Login Disconnect (id 0x00), got id %#x", id)
+	}
+	var reason struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(body), &reason); err != nil {
+		t.Fatalf("Login Disconnect reason is not a JSON text component: %q: %v", body, err)
+	}
+	if reason.Text != wantAsleepJoinText {
+		t.Fatalf("reason text = %q, want %q", reason.Text, wantAsleepJoinText)
+	}
+
+	// The app is told someone wants in.
+	if wakeMsg := readMsg(t, ws); wakeMsg.Type != "wake" {
+		t.Fatalf("expected wake, got %+v", wakeMsg)
+	}
+
+	// No "connect" was ever sent for this attempt.
+	expectNoWSMessage(t, ws, 300*time.Millisecond)
+}
+
+func TestAsleepConnectionDoesNotLeakAdmittedSlot(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_leaktoken12345678"})
+	portMsg := readMsg(t, ws)
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+
+	// maxPlayersPerTunnel rejected connections in a row must never exhaust the tunnel's player cap.
+	for i := 0; i < maxPlayersPerTunnel+5; i++ {
+		p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		p.Write(append(mcHandshake(2), mcLoginStart("Steve")...)) // a real join attempt: a reply and a wake
+		if m := readMsg(t, ws); m.Type != "wake" {
+			t.Fatalf("attempt %d: expected wake, got %+v", i, m)
+		}
+		p.SetReadDeadline(time.Now().Add(2 * time.Second))
+		io.Copy(io.Discard, p) // drain the disconnect
+		p.Close()
+	}
+}
+
+// A player's rejection must not wait on the app's WebSocket write (the "wake" message) actually
+// being read or acknowledged by the app. Unlike closing the WebSocket (which tears down the whole
+// tunnel, including the public listener, via the control connection's own read-error cleanup — not
+// a scenario this feature can be tested against), this leaves the connection open but never reads
+// from it, so any write to it just sits in the OS socket buffer: a real "app is slow/unresponsive"
+// condition, with the tunnel still alive, that c.send's existing deadline-bounded, error-ignored
+// design (see wsWriteTimeout) must not let delay the player-facing disconnect.
+func TestWakeIsSentEvenIfAppWebSocketIsSlowWithoutDelayingDisconnect(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Close()
+	ws := dialWS(t, srv)
+	defer ws.Close()
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_slowtoken12345678"})
+	portMsg := readMsg(t, ws)
+	writeMsg(t, ws, Msg{Type: "asleep"})
+	time.Sleep(50 * time.Millisecond)
+	// From here on, nothing reads from ws: the app is unresponsive, but the control connection
+	// (and so the tunnel and its public port) stays up.
+
+	start := time.Now()
+	player, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
+	if err != nil {
+		t.Fatalf("player dial: %v", err)
+	}
+	defer player.Close()
+	player.Write(append(mcHandshake(2), mcLoginStart("Steve")...))
+	buf := make([]byte, 16)
+	player.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, _ := player.Read(buf); n == 0 {
+		t.Fatal("expected the Login Disconnect reply")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("rejection took too long with an unresponsive app connection: %v", time.Since(start))
 	}
 }

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,6 +34,16 @@ const (
 	udpPreTrustAllowance = 600
 )
 
+// isMessageTooLarge reports whether err is a platform's "the datagram was bigger than the
+// buffer" read error. Only Windows raises this as an error (WSAEMSGSIZE); Linux and other
+// platforms silently truncate an over-size datagram to the buffer length instead, so on those
+// platforms this never matches and the oversize check after ReadFromUDP (n > maxUDPDatagram)
+// is what actually catches it. Matched by substring rather than a platform-specific syscall
+// errno so this file stays buildable without a per-OS variant.
+func isMessageTooLarge(err error) bool {
+	return strings.Contains(err.Error(), "message") && strings.Contains(err.Error(), "larger")
+}
+
 type udpSession struct {
 	id       string
 	raw      [16]byte // id as the 16 bytes a binary frame carries
@@ -43,9 +56,10 @@ type udpSession struct {
 }
 
 type udpState struct {
-	conn *net.UDPConn
-	done chan struct{}
-	once sync.Once
+	conn  *net.UDPConn
+	done  chan struct{}
+	once  sync.Once
+	voice bool // which wire message type/binary frame kind this channel uses — set once at creation, never changed
 
 	mu     sync.Mutex
 	byAddr map[string]*udpSession
@@ -72,31 +86,63 @@ func (u *udpState) remove(s *udpSession) {
 	}
 }
 
-// startUDP opens the tunnel's UDP listener on its public port.
+// startUDP opens the tunnel's legacy UDP listener on its public port (shared with the Java
+// TCP port, or the host's sole UDP endpoint when it didn't ask for a separate Bedrock one).
 func (c *client) startUDP() error {
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: c.publicPort})
+	return c.startUDPChannel(c.publicPort, false)
+}
+
+// startUDPChannel opens a UDP listener on port and stores it as this tunnel's legacy/Bedrock
+// channel (c.udp) or its separate Supporter Plus voice channel (c.voice), per isVoice. The two
+// channels share this same session-tracking and admission logic but never share session ids:
+// each has its own udpState, so a binary frame or JSON message naming a session id from one
+// channel is simply not found when looked up against the other.
+//
+// This only binds the socket and stores it on c.udp/c.voice; it does not start the read/sweep
+// loops. Registration binds every channel this host asked for while holding regSerialize, then
+// starts every channel's goroutines together, only after the client is published and its "port"
+// reply has gone out — see the registration code calling readUDPChannel/sweepUDPChannel. Starting
+// them here instead would let a channel forward traffic (or tear down the client on a write
+// failure) before the client exists in r.clients and before its own port reply is sent, which is
+// exactly what registration's own ordering is built to prevent.
+func (c *client) startUDPChannel(port int, isVoice bool) error {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
 	if err != nil {
 		return err
 	}
-	c.udp = &udpState{
+	u := &udpState{
 		conn:   conn,
 		done:   make(chan struct{}),
+		voice:  isVoice,
 		byAddr: map[string]*udpSession{},
 		byID:   map[string]*udpSession{},
 		perIP:  map[string]int{},
 	}
-	go c.udpReadLoop()
-	go c.udpSweepLoop()
+	if isVoice {
+		c.voice = u
+	} else {
+		c.udp = u
+	}
 	return nil
 }
 
-func (c *client) udpReadLoop() {
-	u := c.udp
+// readUDPChannel is the read loop for one UDP channel (legacy/Bedrock or voice), forwarding
+// each datagram to the host as the wire message type and binary frame kind that channel uses.
+func (c *client) readUDPChannel(u *udpState) {
+	msgType, kind := "udp", frameUDP
+	if u.voice {
+		msgType, kind = "voice_udp", frameVoiceUDP
+	}
 	// Datagrams are read after room for a binary frame's header, so a v2 tunnel can send the buffer as it is.
+	// The read buffer holds one byte more than the largest datagram this relay forwards, so a
+	// datagram of exactly maxUDPDatagram bytes is never mistaken for an oversized one (n would
+	// equal maxUDPDatagram either way) while anything larger is still detectably oversized
+	// (n > maxUDPDatagram) rather than silently truncated to a valid-looking size.
 	frame := make([]byte, frameHeaderLen+maxUDPDatagram)
+	oversizeBuf := make([]byte, maxUDPDatagram+1)
 	buf := frame[frameHeaderLen:]
 	for {
-		n, addr, err := u.conn.ReadFromUDP(buf)
+		n, addr, err := u.conn.ReadFromUDP(oversizeBuf)
 		if err != nil {
 			select {
 			case <-u.done:
@@ -106,9 +152,19 @@ func (c *client) udpReadLoop() {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			log.Printf("[udp] port %d read: %v", c.publicPort, err)
+			if isMessageTooLarge(err) {
+				// Windows reports an over-size datagram as a read error instead of truncating
+				// it (unlike Linux, which silently truncates to the buffer size): the datagram
+				// is already gone either way, so just drop it and keep the listener alive.
+				continue
+			}
+			log.Printf("[udp] port %d read: %v", u.conn.LocalAddr().(*net.UDPAddr).Port, err)
 			return
 		}
+		if n > maxUDPDatagram {
+			continue
+		}
+		copy(buf[:n], oversizeBuf[:n])
 		host := addr.IP.String()
 
 		c.mu.Lock()
@@ -146,11 +202,11 @@ func (c *client) udpReadLoop() {
 
 		c.bytesIn.Add(int64(n))
 		if c.bin {
-			putFrameHeader(frame, frameUDP, raw)
+			putFrameHeader(frame, kind, raw)
 			c.sendFramed(frame[:frameHeaderLen+n])
 			continue
 		}
-		m := Msg{Type: "udp", Conn: id, Data: base64.StdEncoding.EncodeToString(buf[:n])}
+		m := Msg{Type: msgType, Conn: id, Data: base64.StdEncoding.EncodeToString(buf[:n])}
 		if isNew {
 			m.IP = host
 		}
@@ -158,7 +214,8 @@ func (c *client) udpReadLoop() {
 	}
 }
 
-// handleHostUDP sends a host's datagram (a JSON udp frame) back to the session's player.
+// handleHostUDP sends a host's datagram (a JSON udp frame) back to the session's player, on the
+// legacy/Bedrock channel.
 func (c *client) handleHostUDP(m Msg) {
 	data, err := base64.StdEncoding.DecodeString(m.Data)
 	if err != nil {
@@ -167,10 +224,28 @@ func (c *client) handleHostUDP(m Msg) {
 	c.deliverUDP(m.Conn, data)
 }
 
-// deliverUDP sends a datagram the host produced for session id to the player's address. Both the JSON udp frame and the
-// binary frame end up here. It reports false for an empty or over-size datagram, or a session that doesn't exist.
+// deliverUDP sends a datagram the host produced for session id, on the legacy/Bedrock channel,
+// to the player's address. Both the JSON udp frame and the binary frame end up here.
 func (c *client) deliverUDP(id string, data []byte) bool {
-	u := c.udp
+	return c.deliverUDPOn(c.udp, id, data)
+}
+
+// deliverVoiceUDP is deliverUDP's counterpart for the separate Supporter Plus voice channel.
+// Unlike the legacy/Bedrock channel, this re-checks the host's current rank on every datagram
+// (not just at registration), so revoking Supporter Plus mid-session cuts voice off immediately
+// instead of only blocking new registrations.
+func (c *client) deliverVoiceUDP(id string, data []byte) bool {
+	if !c.rel.hasVoice(c.id) {
+		return false
+	}
+	return c.deliverUDPOn(c.voice, id, data)
+}
+
+// deliverUDPOn sends a datagram the host produced for session id, on channel u, to the player's
+// address. It reports false for an empty or over-size datagram, a nil channel, or a session that
+// doesn't exist on that specific channel — a session id from the other UDP channel never resolves
+// here, since each channel keeps its own, independent session map.
+func (c *client) deliverUDPOn(u *udpState, id string, data []byte) bool {
 	if u == nil || len(data) == 0 || len(data) > maxUDPDatagram {
 		return false
 	}
@@ -194,9 +269,14 @@ func (c *client) deliverUDP(id string, data []byte) bool {
 	return true
 }
 
-// closeUDPSession forgets a session; notifyHost tells the host it's gone.
+// closeUDPSession forgets a session on the legacy/Bedrock channel; notifyHost tells the host it's gone.
 func (c *client) closeUDPSession(id string, notifyHost bool) {
-	u := c.udp
+	c.closeUDPChannelSession(c.udp, id, notifyHost)
+}
+
+// closeUDPChannelSession is closeUDPSession's counterpart for an arbitrary channel (legacy/Bedrock
+// or voice), sending the message type that channel uses ("udp_close" or "voice_udp_close").
+func (c *client) closeUDPChannelSession(u *udpState, id string, notifyHost bool) {
 	if u == nil {
 		return
 	}
@@ -206,13 +286,44 @@ func (c *client) closeUDPSession(id string, notifyHost bool) {
 		u.remove(s)
 	}
 	u.mu.Unlock()
-	if s != nil && notifyHost {
-		c.send(Msg{Type: "udp_close", Conn: id})
+	if s == nil || !notifyHost {
+		return
 	}
+	msgType := "udp_close"
+	if u.voice {
+		msgType = "voice_udp_close"
+	}
+	c.send(Msg{Type: msgType, Conn: id})
 }
 
-func (c *client) udpSweepLoop() {
-	u := c.udp
+// startVoice is called with regSerialize held, before publication, for a host that asked for
+// Supporter Plus voice chat (or opted into it automatically and holds the rank). Unlike Bedrock,
+// voice needs no TCP signaling listener — reservePort is only used to get a durable numeric
+// port tied to this host's identity, and its TCP listener is closed immediately since nothing
+// Java-side ever connects to it; only the UDP channel on that same port number is kept.
+func (c *client) startVoice() error {
+	if !c.rel.hasVoice(c.id) {
+		return fmt.Errorf("Voice chat requires Supporter Plus. Ask the operator to assign your VoxelPort ID.")
+	}
+	if c.rel.ports == nil {
+		return fmt.Errorf("Permanent voice ports require a relay data directory.")
+	}
+	id := fmt.Sprintf("%x", sha256.Sum256([]byte("voxelport/voice/"+c.id)))
+	ln, port, err := c.rel.reservePort(id)
+	if err != nil {
+		return fmt.Errorf("Voice port unavailable: %w", err)
+	}
+	ln.Close()
+	if err := c.startUDPChannel(port, true); err != nil {
+		c.rel.releasePort(port)
+		return fmt.Errorf("Voice UDP port %d unavailable: %w", port, err)
+	}
+	c.voicePort = port
+	return nil
+}
+
+// sweepUDPChannel periodically closes sessions on channel u that have gone idle.
+func (c *client) sweepUDPChannel(u *udpState) {
 	t := time.NewTicker(udpSweepTick)
 	defer t.Stop()
 	for {
@@ -230,7 +341,7 @@ func (c *client) udpSweepLoop() {
 		}
 		u.mu.Unlock()
 		for _, id := range idle {
-			c.closeUDPSession(id, true)
+			c.closeUDPChannelSession(u, id, true)
 		}
 	}
 }
