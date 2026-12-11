@@ -1576,11 +1576,12 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 		c.rejectWhileAsleep(pc, host)
 		return
 	}
-	if !bedrock {
-		c.totalConns.Add(1)
-	}
-
 	c.send(Msg{Type: "connect", Conn: id, IP: host, Bedrock: bedrock})
+
+	// totalConns counts a Java connection only once it sends its first byte. A Minecraft client always speaks first
+	// (handshake), while uptime monitors and port scanners open the port and close it without sending anything; counting
+	// at accept made one monitored tunnel report ~3,700 "player connections" an hour with zero bytes relayed.
+	counted := bedrock
 
 	// The payload is read straight into buf after room for a binary frame's header, so a v2 tunnel needs no second copy.
 	raw, _ := rawID(id)
@@ -1600,6 +1601,10 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 		conn.SetReadDeadline(time.Now().Add(deadline))
 		n, err := conn.Read(buf[frameHeaderLen:])
 		if n > 0 {
+			if !counted {
+				counted = true
+				c.totalConns.Add(1)
+			}
 			deadline = c.rel.idlePlayerTimeout
 			c.bytesIn.Add(int64(n))
 			if c.bin {

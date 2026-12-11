@@ -634,3 +634,39 @@ func TestAsleepJoinTextSaysHowLongToWait(t *testing.T) {
 		t.Fatalf("PC join = %q", got)
 	}
 }
+
+// A connection that opens the port and closes it without sending a byte (an uptime monitor or port
+// scanner) is not a player connection: totalConns must not count it. The first real byte counts it once.
+func TestSilentProbeIsNotCountedAsConnection(t *testing.T) {
+	_, ws, c, port := asleepTunnel(t, "vp_probecount12345678")
+	writeMsg(t, ws, Msg{Type: "awake"})
+	waitAsleep(t, c, false)
+
+	probe := dialPort(t, port)
+	if m := readMsg(t, ws); m.Type != "connect" {
+		t.Fatalf("expected connect, got %+v", m)
+	}
+	probe.Close()
+	if m := readMsg(t, ws); m.Type != "close" {
+		t.Fatalf("expected close for the silent probe, got %+v", m)
+	}
+	if n := c.totalConns.Load(); n != 0 {
+		t.Fatalf("totalConns = %d after a zero-byte probe, want 0", n)
+	}
+
+	p := dialPort(t, port)
+	if m := readMsg(t, ws); m.Type != "connect" {
+		t.Fatalf("expected connect, got %+v", m)
+	}
+	p.Write(mcHandshake(2))
+	if m := readMsg(t, ws); m.Type != "data" {
+		t.Fatalf("expected data, got %+v", m)
+	}
+	p.Write(mcLoginStart("Steve"))
+	if m := readMsg(t, ws); m.Type != "data" {
+		t.Fatalf("expected data, got %+v", m)
+	}
+	if n := c.totalConns.Load(); n != 1 {
+		t.Fatalf("totalConns = %d, want 1: a player is counted once, on its first byte", n)
+	}
+}
