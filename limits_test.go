@@ -242,9 +242,8 @@ func TestL2_PlayersPerIPv4AddressPerTunnel(t *testing.T) {
 			t.Fatalf("player %d: %v", i+1, err)
 		}
 		players = append(players, p)
-		if m := readMsg(t, ws); m.Type != "connect" {
-			t.Fatalf("player %d: expected connect, got %+v", i+1, m)
-		}
+		p.Write(testPreamble) // a player is announced once it speaks
+		expectConnect(t, ws)
 	}
 	extra, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -279,9 +278,8 @@ func TestL2_PlayersPerIPv6PrefixPerTunnel(t *testing.T) {
 			t.Fatalf("player %d: %v", i+1, err)
 		}
 		players = append(players, p)
-		if m := readMsg(t, ws); m.Type != "connect" {
-			t.Fatalf("player %d: expected connect, got %+v", i+1, m)
-		}
+		p.Write(testPreamble) // a player is announced once it speaks
+		expectConnect(t, ws)
 	}
 	extra, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -298,9 +296,8 @@ func TestL2_PlayersPerIPv6PrefixPerTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer v4.Close()
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("an IPv4 player is not held back by the IPv6 count: %+v", m)
-	}
+	v4.Write(testPreamble) // a player is announced once it speaks
+	expectConnect(t, ws)
 }
 
 func TestL2_ThePlayerCountIsReleasedWhenAPlayerLeaves(t *testing.T) {
@@ -313,9 +310,8 @@ func TestL2_ThePlayerCountIsReleasedWhenAPlayerLeaves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatal(m)
-	}
+	p1.Write(testPreamble) // a player is announced once it speaks
+	expectConnect(t, ws)
 	p1.Close()
 	readUntil(t, ws, "close")
 	p2, err := net.Dial("tcp", addr)
@@ -323,9 +319,8 @@ func TestL2_ThePlayerCountIsReleasedWhenAPlayerLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p2.Close()
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("the slot is free again: %+v", m)
-	}
+	p2.Write(testPreamble) // a player is announced once it speaks
+	expectConnect(t, ws)
 }
 
 // ─── The per-source player count, without needing many source addresses ──────

@@ -1574,11 +1574,16 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 		c.rejectWhileAsleep(pc, host)
 		return
 	}
-	if !bedrock {
-		c.totalConns.Add(1)
+	// A Java connection is announced to the host ("connect") and counted in totalConns only once it sends its first byte.
+	// A Minecraft client always speaks first (handshake), while uptime monitors and port scanners open the port and close
+	// it without sending anything: announcing those at accept made one monitored host open ~1 local connection a second
+	// to its server for nothing, and counted ~3,700 "player connections" an hour with zero bytes relayed. The silent
+	// connection still holds its admission slot until initialPlayerTimeout reaps it. Bedrock signaling is announced at
+	// once and never counted, as before.
+	announced := bedrock
+	if bedrock {
+		c.send(Msg{Type: "connect", Conn: id, IP: host, Bedrock: true})
 	}
-
-	c.send(Msg{Type: "connect", Conn: id, IP: host, Bedrock: bedrock})
 
 	// The payload is read straight into buf after room for a binary frame's header, so a v2 tunnel needs no second copy.
 	raw, _ := rawID(id)
@@ -1598,6 +1603,12 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 		conn.SetReadDeadline(time.Now().Add(deadline))
 		n, err := conn.Read(buf[frameHeaderLen:])
 		if n > 0 {
+			if !announced {
+				announced = true
+				c.totalConns.Add(1)
+				// Same ordered write path as the data frame below, so the host always sees connect first.
+				c.send(Msg{Type: "connect", Conn: id, IP: host})
+			}
 			deadline = c.rel.idlePlayerTimeout
 			c.bytesIn.Add(int64(n))
 			if c.bin {
@@ -1618,7 +1629,9 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	}
 	c.mu.Unlock()
 	pc.close()
-	c.send(Msg{Type: "close", Conn: id})
+	if announced {
+		c.send(Msg{Type: "close", Conn: id})
+	}
 }
 
 // close tears down a client's listener and all player connections, releases
