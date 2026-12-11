@@ -434,16 +434,16 @@ func TestAsleepPendingRejectionsAreCappedPerSourceEvenBelowTheTunnelCap(t *testi
 	}
 }
 
-// After "awake", a connection bridges exactly as it always has (connect is sent, bytes flow).
+// After "awake", a connection bridges exactly as it always has (connect on its first bytes, then the bytes flow).
 func TestAwakeTunnelBridgesNormallyAfterSleeping(t *testing.T) {
 	_, ws, c, port := asleepTunnel(t, "vp_asleepawake1234567")
 	writeMsg(t, ws, Msg{Type: "awake"})
 	waitAsleep(t, c, false)
 	p := dialPort(t, port)
+	p.Write(mcHandshake(2))
 	if m := readMsg(t, ws); m.Type != "connect" {
 		t.Fatalf("expected connect once awake, got %+v", m)
 	}
-	p.Write(mcHandshake(2))
 	if m := readMsg(t, ws); m.Type != "data" {
 		t.Fatalf("expected the handshake bytes to be bridged, got %+v", m)
 	}
@@ -635,38 +635,53 @@ func TestAsleepJoinTextSaysHowLongToWait(t *testing.T) {
 	}
 }
 
-// A connection that opens the port and closes it without sending a byte (an uptime monitor or port
-// scanner) is not a player connection: totalConns must not count it. The first real byte counts it once.
+// A connection that opens the port and closes it without sending a byte (an uptime monitor or port scanner) is not a
+// player: the host is never told about it (no connect, no close, so it opens no local connection) and totalConns does
+// not count it. A real player is announced and counted once, on its first byte.
 func TestSilentProbeIsNotCountedAsConnection(t *testing.T) {
 	_, ws, c, port := asleepTunnel(t, "vp_probecount12345678")
 	writeMsg(t, ws, Msg{Type: "awake"})
 	waitAsleep(t, c, false)
 
-	probe := dialPort(t, port)
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("expected connect, got %+v", m)
+	for range 3 {
+		dialPort(t, port).Close()
 	}
-	probe.Close()
-	if m := readMsg(t, ws); m.Type != "close" {
-		t.Fatalf("expected close for the silent probe, got %+v", m)
+	// Admission slots are released once each probe's read loop sees the close.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.mu.Lock()
+		n := len(c.players)
+		c.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d silent probes are still held as players", n)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if n := c.totalConns.Load(); n != 0 {
-		t.Fatalf("totalConns = %d after a zero-byte probe, want 0", n)
+		t.Fatalf("totalConns = %d after zero-byte probes, want 0", n)
 	}
 
 	p := dialPort(t, port)
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("expected connect, got %+v", m)
-	}
 	p.Write(mcHandshake(2))
-	if m := readMsg(t, ws); m.Type != "data" {
-		t.Fatalf("expected data, got %+v", m)
+	m := readMsg(t, ws)
+	if m.Type != "connect" {
+		t.Fatalf("the probes must not reach the host: expected the real player's connect first, got %+v", m)
+	}
+	if d := readMsg(t, ws); d.Type != "data" || d.Conn != m.Conn {
+		t.Fatalf("expected the handshake bytes right after connect, got %+v", d)
 	}
 	p.Write(mcLoginStart("Steve"))
-	if m := readMsg(t, ws); m.Type != "data" {
-		t.Fatalf("expected data, got %+v", m)
+	if d := readMsg(t, ws); d.Type != "data" {
+		t.Fatalf("expected data, got %+v", d)
 	}
 	if n := c.totalConns.Load(); n != 1 {
 		t.Fatalf("totalConns = %d, want 1: a player is counted once, on its first byte", n)
+	}
+	p.Close()
+	if d := readMsg(t, ws); d.Type != "close" || d.Conn != m.Conn {
+		t.Fatalf("an announced player's close still reaches the host, got %+v", d)
 	}
 }

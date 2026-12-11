@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -69,6 +70,61 @@ func readMsg(t *testing.T, ws *websocket.Conn) Msg {
 	return m
 }
 
+// testPreamble is the first byte every test player sends. The relay announces a Java player to the host ("connect") only
+// once it speaks, as a real client's handshake does, so a test player has to send something before connect arrives.
+var testPreamble = []byte{0x00}
+
+// dialPlayer connects a test player to a public port and sends testPreamble. Pair it with expectConnect.
+func dialPlayer(t *testing.T, port int) net.Conn {
+	t.Helper()
+	p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(port)))
+	if err != nil {
+		t.Fatalf("player dial: %v", err)
+	}
+	if _, err := p.Write(testPreamble); err != nil {
+		t.Fatalf("player preamble write: %v", err)
+	}
+	return p
+}
+
+// expectConnect reads the "connect" for a player opened with dialPlayer, then the data frame carrying its preamble (JSON
+// or binary), and returns the connect message. Open and expect players one at a time, so their frames don't interleave.
+func expectConnect(t *testing.T, ws *websocket.Conn) Msg {
+	t.Helper()
+	m := readMsg(t, ws)
+	if m.Type != "connect" || m.Conn == "" {
+		t.Fatalf("expected connect, got %+v", m)
+	}
+	expectPreamble(t, ws, m.Conn)
+	return m
+}
+
+// expectPreamble reads the data frame that carries a dialPlayer preamble for connection id.
+func expectPreamble(t *testing.T, ws *websocket.Conn, id string) {
+	t.Helper()
+	ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	mt, raw, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("read ws (preamble): %v", err)
+	}
+	if mt == websocket.BinaryMessage {
+		want, _ := rawID(id)
+		if len(raw) != frameHeaderLen+len(testPreamble) || raw[0] != frameTCP || !bytes.Equal(raw[1:frameHeaderLen], want[:]) ||
+			!bytes.Equal(raw[frameHeaderLen:], testPreamble) {
+			t.Fatalf("expected the preamble as a binary frame for %s, got %x", id, raw)
+		}
+		return
+	}
+	var m Msg
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal %q: %v", raw, err)
+	}
+	got, _ := base64.StdEncoding.DecodeString(m.Data)
+	if m.Type != "data" || m.Conn != id || !bytes.Equal(got, testPreamble) {
+		t.Fatalf("expected the preamble data frame for %s, got %+v", id, m)
+	}
+}
+
 func writeMsg(t *testing.T, ws *websocket.Conn, m Msg) {
 	t.Helper()
 	if err := ws.WriteJSON(m); err != nil {
@@ -109,7 +165,11 @@ func TestAssignsPortAndBridgesPlayer(t *testing.T) {
 	}
 	defer player.Close()
 
-	// Relay announces the new connection.
+	// The relay announces a player only once it speaks (TestSilentProbeIsNotCountedAsConnection covers a player that never does).
+	// Player -> host: the first bytes bring the connect, then arrive as a data frame.
+	if _, err := player.Write([]byte("hello-server")); err != nil {
+		t.Fatalf("player write: %v", err)
+	}
 	connMsg := readMsg(t, ws)
 	if connMsg.Type != "connect" || connMsg.Conn == "" {
 		t.Fatalf("expected connect frame, got %+v", connMsg)
@@ -117,11 +177,6 @@ func TestAssignsPortAndBridgesPlayer(t *testing.T) {
 	connID := connMsg.Conn
 	if len(connID) != 32 {
 		t.Fatalf("expected a 128-bit (32 hex char) connection id, got %d chars: %q", len(connID), connID)
-	}
-
-	// Player -> host: bytes arrive as a data frame.
-	if _, err := player.Write([]byte("hello-server")); err != nil {
-		t.Fatalf("player write: %v", err)
 	}
 	dataMsg := readMsg(t, ws)
 	if dataMsg.Type != "data" || dataMsg.Conn != connID {
@@ -163,10 +218,10 @@ func TestMeteringCountsUsage(t *testing.T) {
 		t.Fatalf("player dial: %v", err)
 	}
 	defer player.Close()
-	_ = readMsg(t, ws) // connect
 
 	payload := "twelve bytes"
 	player.Write([]byte(payload))
+	_ = readMsg(t, ws) // connect (sent on the first byte)
 	_ = readMsg(t, ws) // data (ensures relay processed the bytes)
 
 	// /api/status should reflect the active tunnel and its metered upload.
@@ -385,15 +440,9 @@ func TestPerTunnelPlayerCap(t *testing.T) {
 			p.Close()
 		}
 	}()
-	for i := range maxPlayersPerTunnel {
-		p, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("player %d dial: %v", i, err)
-		}
-		players = append(players, p)
-		if m := readMsg(t, ws); m.Type != "connect" {
-			t.Fatalf("player %d: expected connect frame, got %+v", i, m)
-		}
+	for range maxPlayersPerTunnel {
+		players = append(players, dialPlayer(t, portMsg.Port))
+		expectConnect(t, ws)
 	}
 
 	// One more, over the cap, must be rejected (closed without a connect frame).
@@ -547,27 +596,14 @@ func TestSlowPlayerDoesNotBlockOtherPlayers(t *testing.T) {
 
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_slowplayer_123456789"})
 	portMsg := readMsg(t, ws)
-	addr := net.JoinHostPort("127.0.0.1", itoa(portMsg.Port))
 
-	slow, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("slow player dial: %v", err)
-	}
+	slow := dialPlayer(t, portMsg.Port)
 	defer slow.Close()
-	slowConn := readMsg(t, ws)
-	if slowConn.Type != "connect" {
-		t.Fatalf("expected connect for slow player, got %+v", slowConn)
-	}
+	slowConn := expectConnect(t, ws)
 
-	fast, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("fast player dial: %v", err)
-	}
+	fast := dialPlayer(t, portMsg.Port)
 	defer fast.Close()
-	fastConn := readMsg(t, ws)
-	if fastConn.Type != "connect" {
-		t.Fatalf("expected connect for fast player, got %+v", fastConn)
-	}
+	fastConn := expectConnect(t, ws)
 
 	// Flood the slow player with far more data than any realistic OS socket
 	// buffer could absorb without ever reading from `slow` — this is what a
@@ -644,15 +680,9 @@ func TestPlayerPerIPLimitEnforced(t *testing.T) {
 			p.Close()
 		}
 	}()
-	for i := range cfg.MaxPlayersPerIPTunnel {
-		p, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("player %d dial: %v", i, err)
-		}
-		players = append(players, p)
-		if m := readMsg(t, ws); m.Type != "connect" {
-			t.Fatalf("player %d: expected connect, got %+v", i, m)
-		}
+	for range cfg.MaxPlayersPerIPTunnel {
+		players = append(players, dialPlayer(t, portMsg.Port))
+		expectConnect(t, ws)
 	}
 
 	extra, err := net.Dial("tcp", addr)
@@ -680,14 +710,9 @@ func TestPlayerPerIPLimitDoesNotAffectOtherIPs(t *testing.T) {
 	portMsg := readMsg(t, ws)
 	addr := net.JoinHostPort("127.0.0.1", itoa(portMsg.Port))
 
-	p1, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("player1 dial: %v", err)
-	}
+	p1 := dialPlayer(t, portMsg.Port)
 	defer p1.Close()
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("player1: expected connect, got %+v", m)
-	}
+	expectConnect(t, ws)
 
 	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.2")}}
 	p2, err := dialer.Dial("tcp", addr)
@@ -695,13 +720,13 @@ func TestPlayerPerIPLimitDoesNotAffectOtherIPs(t *testing.T) {
 		t.Skipf("cannot bind to 127.0.0.2 in this environment: %v", err)
 	}
 	defer p2.Close()
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("player2 (different IP): expected connect, got %+v", m)
-	}
+	p2.Write(testPreamble)
+	expectConnect(t, ws)
 }
 
 // TestInactivePlayerTimedOut confirms a player that connects but never sends
-// anything is dropped after the initial-inactivity window.
+// anything is dropped after the initial-inactivity window, and that the host
+// is never told about it (no connect, no close).
 func TestInactivePlayerTimedOut(t *testing.T) {
 	cfg := testConfig()
 	cfg.InitialPlayerTimeout = 200 * time.Millisecond
@@ -717,9 +742,6 @@ func TestInactivePlayerTimedOut(t *testing.T) {
 		t.Fatalf("player dial: %v", err)
 	}
 	defer p.Close()
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("expected connect, got %+v", m)
-	}
 
 	// Never send anything. The relay should close the connection.
 	p.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -727,6 +749,7 @@ func TestInactivePlayerTimedOut(t *testing.T) {
 	if _, err := p.Read(buf); err == nil {
 		t.Fatalf("expected the relay to close an inactive player connection")
 	}
+	expectNoWSMessage(t, ws, 300*time.Millisecond)
 }
 
 // TestActiveTrafficKeepsPlayerAlive confirms sending data resets the
@@ -743,14 +766,9 @@ func TestActiveTrafficKeepsPlayerAlive(t *testing.T) {
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_activetraffic_123456789012"})
 	portMsg := readMsg(t, ws)
 
-	p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-	if err != nil {
-		t.Fatalf("player dial: %v", err)
-	}
+	p := dialPlayer(t, portMsg.Port)
 	defer p.Close()
-	if m := readMsg(t, ws); m.Type != "connect" {
-		t.Fatalf("expected connect, got %+v", m)
-	}
+	expectConnect(t, ws)
 
 	// Keep sending small bytes for longer than the initial timeout would
 	// otherwise allow, well within the (longer) idle window each time.
@@ -1191,25 +1209,13 @@ func TestCrossTunnelIsolation(t *testing.T) {
 		t.Fatalf("hosts A and B were assigned the same port: %d", portA.Port)
 	}
 
-	playerA, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portA.Port)))
-	if err != nil {
-		t.Fatalf("player A dial: %v", err)
-	}
+	playerA := dialPlayer(t, portA.Port)
 	defer playerA.Close()
-	connA := readMsg(t, hostA)
-	if connA.Type != "connect" {
-		t.Fatalf("expected connect on host A, got %+v", connA)
-	}
+	connA := expectConnect(t, hostA)
 
-	playerB, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portB.Port)))
-	if err != nil {
-		t.Fatalf("player B dial: %v", err)
-	}
+	playerB := dialPlayer(t, portB.Port)
 	defer playerB.Close()
-	connB := readMsg(t, hostB)
-	if connB.Type != "connect" {
-		t.Fatalf("expected connect on host B, got %+v", connB)
-	}
+	connB := expectConnect(t, hostB)
 
 	// Player A's traffic must only ever reach host A.
 	playerA.Write([]byte("only-for-a"))
@@ -1260,12 +1266,9 @@ func TestLargePayloadIntegrityPlayerToHost(t *testing.T) {
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_bigp2h_123456789012"})
 	portMsg := readMsg(t, ws)
 
-	player, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-	if err != nil {
-		t.Fatalf("player dial: %v", err)
-	}
+	player := dialPlayer(t, portMsg.Port)
 	defer player.Close()
-	readMsg(t, ws) // connect
+	expectConnect(t, ws) // connect
 
 	const size = 4 * 1024 * 1024 // 4MB
 	data := make([]byte, size)
@@ -1312,12 +1315,9 @@ func TestLargePayloadIntegrityHostToPlayer(t *testing.T) {
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_bigh2p_123456789012"})
 	portMsg := readMsg(t, ws)
 
-	player, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-	if err != nil {
-		t.Fatalf("player dial: %v", err)
-	}
+	player := dialPlayer(t, portMsg.Port)
 	defer player.Close()
-	connMsg := readMsg(t, ws)
+	connMsg := expectConnect(t, ws)
 	connID := connMsg.Conn
 
 	const chunkSize = 256 * 1024
@@ -1418,12 +1418,9 @@ func TestReconnectWhilePlayersConnected(t *testing.T) {
 	writeMsg(t, ws1, Msg{Type: "register", Token: "vp_reconnectplayers_123456789012"})
 	portMsg := readMsg(t, ws1)
 
-	p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-	if err != nil {
-		t.Fatalf("player dial: %v", err)
-	}
+	p := dialPlayer(t, portMsg.Port)
 	defer p.Close()
-	readMsg(t, ws1) // connect
+	expectConnect(t, ws1) // connect
 
 	ws2 := dialWS(t, srv)
 	defer ws2.Close()
@@ -1505,12 +1502,9 @@ func TestMalformedBase64DataIgnored(t *testing.T) {
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_badbase64_123456789012"})
 	portMsg := readMsg(t, ws)
 
-	p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-	if err != nil {
-		t.Fatalf("player dial: %v", err)
-	}
+	p := dialPlayer(t, portMsg.Port)
 	defer p.Close()
-	connMsg := readMsg(t, ws)
+	connMsg := expectConnect(t, ws)
 
 	writeMsg(t, ws, Msg{Type: "data", Conn: connMsg.Conn, Data: "not-valid-base64!!!"})
 
@@ -1556,14 +1550,10 @@ func TestRapidOpenCloseCycles(t *testing.T) {
 	defer ws.Close()
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_rapidcycle_123456789012"})
 	portMsg := readMsg(t, ws)
-	addr := net.JoinHostPort("127.0.0.1", itoa(portMsg.Port))
 
 	for range 50 {
-		p, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatalf("dial: %v", err)
-		}
-		readMsg(t, ws) // connect
+		p := dialPlayer(t, portMsg.Port)
+		expectConnect(t, ws) // connect
 		p.Close()
 		readMsg(t, ws) // close (from the read loop observing the reset/EOF)
 	}
@@ -1610,12 +1600,9 @@ func TestShutdownClosesActiveTunnelsAndPlayers(t *testing.T) {
 	writeMsg(t, ws, Msg{Type: "register", Token: "vp_shutdown_123456789012"})
 	portMsg := readMsg(t, ws)
 
-	p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-	if err != nil {
-		t.Fatalf("player dial: %v", err)
-	}
+	p := dialPlayer(t, portMsg.Port)
 	defer p.Close()
-	readMsg(t, ws) // connect
+	expectConnect(t, ws) // connect
 
 	r.shutdown()
 
@@ -1679,11 +1666,8 @@ func TestHostCloseFlushesPendingData(t *testing.T) {
 	portMsg := readMsg(t, ws)
 
 	for i := 0; i < 20; i++ {
-		player, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(portMsg.Port)))
-		if err != nil {
-			t.Fatalf("player dial: %v", err)
-		}
-		connMsg := readMsg(t, ws)
+		player := dialPlayer(t, portMsg.Port)
+		connMsg := expectConnect(t, ws)
 		reply := strings.Repeat("status-reply-", 500)
 		writeMsg(t, ws, Msg{Type: "data", Conn: connMsg.Conn, Data: base64.StdEncoding.EncodeToString([]byte(reply))})
 		writeMsg(t, ws, Msg{Type: "close", Conn: connMsg.Conn})

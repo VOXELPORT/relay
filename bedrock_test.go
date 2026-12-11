@@ -194,13 +194,14 @@ func TestBedrockSeparateTCPAndUDPEcho(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer p.Close()
-				connect := readBedrockMsg(t, ws)
-				if connect.Type != "connect" || connect.Bedrock != signaling || connect.Conn == "" || connect.IP == "" {
-					t.Fatalf("wrong endpoint signaled: %+v", connect)
-				}
+				// Write first: a Java player is announced only once it speaks (Bedrock signaling at once); connect still comes first.
 				payload := bytes.Repeat([]byte("signaling echo"), 3000)
 				if _, err := p.Write(payload); err != nil {
 					t.Fatal(err)
+				}
+				connect := readBedrockMsg(t, ws)
+				if connect.Type != "connect" || connect.Bedrock != signaling || connect.Conn == "" || connect.IP == "" {
+					t.Fatalf("wrong endpoint signaled: %+v", connect)
 				}
 				var got []byte
 				for len(got) < len(payload) {

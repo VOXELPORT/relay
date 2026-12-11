@@ -68,13 +68,13 @@ func expectJSON(t *testing.T, ws *websocket.Conn, typ string) Msg {
 
 // openPlayer connects a player to the tunnel's public port and returns it with the connection id the host was told about
 // (the "connect" frame is a JSON text frame in both modes).
+// It sends testPreamble first (the relay only announces a player once it speaks) and consumes that preamble's data frame.
 func openPlayer(t *testing.T, ws *websocket.Conn, port int) (net.Conn, string) {
 	t.Helper()
-	p, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(port)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p, expectJSON(t, ws, "connect").Conn
+	p := dialPlayer(t, port)
+	id := expectJSON(t, ws, "connect").Conn
+	expectPreamble(t, ws, id)
+	return p, id
 }
 
 func readPlayer(t *testing.T, p net.Conn, n int) []byte {
@@ -415,7 +415,7 @@ func TestB4_ByteCountersAreTheSameInBothModes(t *testing.T) {
 	}
 	inJSON, outJSON := counts(false, "vp_b4count_jsonjsonjson")
 	inBin, outBin := counts(true, "vp_b4count_binbinbinbin")
-	if inJSON != 1000 || outJSON != 700 {
+	if inJSON != int64(1000+len(testPreamble)) || outJSON != 700 { // openPlayer's preamble is player data too
 		t.Fatalf("JSON mode counts payload bytes: in=%d out=%d", inJSON, outJSON)
 	}
 	if inBin != inJSON || outBin != outJSON {
