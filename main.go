@@ -204,8 +204,9 @@ func main() {
 	go func() {
 		log.Printf("VoxelPort relay listening on %s, ports %d-%d (per IPv4: %d tunnels, %d players/tunnel, %d registrations/min; per IPv6 /64: %d, %d, %d)",
 			*listen, *minPort, *maxPort, *maxTunnelsPerIP, *maxPlayersPerIP, *regLimitIP, *maxTunnelsPerIP6, *maxPlayersPerIP6, *regLimitIP6)
-		if *cert == "" {
-			log.Printf("WARNING: no TLS certificate configured — device tokens and game traffic travel unencrypted. Pass -tls-cert and -tls-key to enable.")
+		// Behind a local TLS proxy (Caddy, as deployed) -listen is a loopback address and needs no certificate of its own.
+		if host, _, _ := net.SplitHostPort(*listen); *cert == "" && !isLoopbackHost(host) {
+			log.Printf("WARNING: -listen %s is not a loopback address and no TLS certificate is configured: device tokens travel unencrypted. Pass -tls-cert and -tls-key, or put a TLS proxy in front.", *listen)
 		}
 		if *cert != "" {
 			serveErr <- srv.ListenAndServeTLS(*cert, *key)
@@ -373,4 +374,13 @@ func (r *relay) servePanel(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(panelHTML))
+}
+
+// isLoopbackHost reports whether host (from -listen) only accepts connections from this machine.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
