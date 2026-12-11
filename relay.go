@@ -69,12 +69,6 @@ type Msg struct {
 	Client string `json:"client,omitempty"`
 	// Seconds is how long until what a "notice" announces happens (0 = now, or no time given).
 	Seconds int `json:"seconds,omitempty"`
-	// Join codes (join.go): Code is shown to the host and typed by a player; Peer names one player waiting to
-	// connect; Signal is a WebRTC setup message passed between them; P2P turns join codes on or off.
-	Code   string `json:"code,omitempty"`
-	Peer   string `json:"peer,omitempty"`
-	Signal string `json:"signal,omitempty"`
-	P2P    *bool  `json:"p2p,omitempty"`
 	// Bin asks for (in register) and confirms (in port) protocol v2: payloads as binary frames. Older clients never send
 	// it and ignore it in port, so they keep getting JSON.
 	Bin int `json:"bin,omitempty"`
@@ -300,10 +294,9 @@ type client struct {
 	blocked   map[string]bool
 	closeOnce sync.Once
 
-	peers      map[string]*joiner // players waiting to connect peer-to-peer (join.go; guarded by mu)
-	direct     *directState       // Direct mode (guarded by mu); nil unless the host turned it on and it was verified
-	directAsks []time.Time        // when the host last asked for Direct mode (guarded by mu), to rate-limit it
-	closed     chan struct{}      // closed when the tunnel is torn down
+	direct     *directState  // Direct mode (guarded by mu); nil unless the host turned it on and it was verified
+	directAsks []time.Time   // when the host last asked for Direct mode (guarded by mu), to rate-limit it
+	closed     chan struct{} // closed when the tunnel is torn down
 
 	udp       *udpState // legacy Java-port UDP, or the opted-in separate Bedrock endpoint
 	voice     *udpState // separate UDP endpoint for Supporter Plus voice chat
@@ -312,7 +305,7 @@ type client struct {
 
 	badFrameAt    atomic.Int64   // when a malformed binary frame was last logged (unix nanoseconds), to rate-limit the log
 	listing       *Listing       // public server-list entry, nil unless the host opted in (guarded by mu)
-	asleep        bool           // host told us its local server is idle/stopped (guarded by mu); used to reject joiners with a "waking up" message
+	asleep        bool           // host told us its local server is idle/stopped (guarded by mu); players get a "waking up" answer instead of a bridge
 	asleepPending map[string]int // limitKey(source IP) -> rejections currently in flight while asleep (guarded by mu); bounds asleep.go's hold time the same way ipCounts bounds a live player
 
 	name  string // app and version the host reported (cleaned), for the log only
@@ -405,7 +398,6 @@ type relay struct {
 	// publicHost is the hostname players use with a port (play.voxelport.in);
 	// hidden lists server-list entries an operator has taken down.
 	names      *nameStore
-	join       *joinHub // join codes for peer-to-peer connections; nil = off
 	publicHost string
 	hidden     *hiddenList
 	// supporters lists hosts the operator has thanked (badge, pinned in the list,
@@ -608,7 +600,6 @@ type relayConfig struct {
 	RegLimitIP6            int
 
 	Names      *nameStore
-	Join       *joinHub
 	PublicHost string
 	Hidden     *hiddenList
 	Supporters *supporterList
@@ -664,7 +655,6 @@ func newRelay(cfg relayConfig) *relay {
 		idlePlayerTimeout:      idleTimeout,
 		regLimiter:             newRegLimiter(orDefault(cfg.RegLimitIP, regLimitMax), orDefault(cfg.RegLimitIP6, regLimitMax6)),
 		names:                  cfg.Names,
-		join:                   cfg.Join,
 		publicHost:             cfg.PublicHost,
 		hidden:                 cfg.Hidden,
 		supporters:             cfg.Supporters,
@@ -1141,7 +1131,6 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		name:       clientName,
 		route:      route,
 		closed:     make(chan struct{}),
-		peers:      make(map[string]*joiner),
 		bin:        reg.Bin == 1,
 	}
 	for _, blockedIP := range reg.BlockedIPs {
@@ -1376,10 +1365,6 @@ func (r *relay) handleClientMsg(c *client, m Msg) {
 		c.mu.Lock()
 		c.asleep = false
 		c.mu.Unlock()
-
-	case "p2p", "p2p_rotate", "peer_signal", "peer_close":
-		// Join codes: a host lets players connect to it peer-to-peer (join.go).
-		r.handleHostP2P(c, m)
 
 	case "direct":
 		// Direct mode: the host opened a port on its router and wants players to skip the relay.
@@ -1660,7 +1645,6 @@ func (c *client) close(r *relay) {
 			r.releasePort(c.bedrockPort)
 		}
 		r.stopDirect(c) // players of a stopped host go back to the relay, and its IP leaves DNS
-		r.hostGone(c)   // its join code stops working and players waiting to connect are told
 		c.ws.Close()
 		r.releasePort(c.publicPort)
 		r.removeTunnel(c.sourceIP)
