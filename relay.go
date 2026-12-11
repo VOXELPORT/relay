@@ -436,7 +436,6 @@ type relay struct {
 	// Background goroutine control.
 	done     chan struct{}
 	doneOnce sync.Once
-	sweepTk  *time.Ticker // sticky-port sweep; stopped in shutdown
 }
 
 // operatorNotice is an announcement the operator sent to every host: "relay restarting in 10 minutes".
@@ -694,8 +693,7 @@ func newRelay(cfg relayConfig) *relay {
 
 func (r *relay) sweepLoop() {
 	tk := time.NewTicker(stickyPortSweepTick)
-	r.sweepTk = tk
-	defer tk.Stop()
+	defer tk.Stop() // the loop returns once shutdown closes r.done
 	for {
 		select {
 		case <-tk.C:
@@ -1725,9 +1723,6 @@ func (r *relay) shutdown() {
 	// Signal all background goroutines to stop.
 	r.closeDone()
 	r.regLimiter.stop()
-	if r.sweepTk != nil {
-		r.sweepTk.Stop()
-	}
 	r.mu.Lock()
 	clients := make([]*client, 0, len(r.clients))
 	for _, c := range r.clients {
