@@ -1,4 +1,18 @@
+<div align="center">
+
+<img src="https://voxelport.in/logo.png" width="100" alt="VoxelPort" />
+
 # VoxelPort Relay
+
+**The server that bridges Minecraft players to hosts, so servers need no port forwarding.**
+
+[![Website](https://img.shields.io/badge/Website-voxelport.in-5FAE3B?style=flat-square)](https://voxelport.in)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?style=flat-square)](https://discord.gg/JAUfmey2fP)
+[![License: MIT](https://img.shields.io/badge/License-MIT-5FAE3B?style=flat-square)](https://github.com/VOXELPORT/relay/blob/main/LICENSE)
+
+<a href="SECURITY.md">Security</a> · <a href="DEPLOY.md">Deploy</a> · <a href="RELEASE-NOTES.md">Release notes</a> · <a href="https://discord.gg/JAUfmey2fP">Discord</a>
+
+</div>
 
 The server-side counterpart to the VoxelPort desktop app. It:
 
@@ -26,6 +40,12 @@ This README covers build/run/protocol/limits.
 VoxelPort uses anonymous bearer device tokens as tunnel identities. Tokens
 are generated locally by the app and are not tied to an account — the
 official relay accepts any well-formed token (`vp_[A-Za-z0-9_-]{10,}`).
+
+> **Auth is required by default.** The relay refuses to start unless you set
+> `-token-secret` (or `RELAY_TOKEN_SECRET`) **or** explicitly opt in to
+> anonymous hosting with `-allow-anonymous` (or `RELAY_ALLOW_ANONYMOUS=true`).
+> The official relays opt in, because the stock apps generate unprefixed
+> tokens. A relay you run for your own friends should set a secret.
 **Knowledge of a token is sufficient to reconnect as that tunnel identity, so
 a token should be treated as a secret**, the same way you'd treat a password.
 
@@ -89,6 +109,7 @@ GOOS=linux GOARCH=amd64 go build -o voxelport-relay .
 | `-reserved-ports` | 25565 | comma-separated ports inside the range that are never handed to a tunnel (ports other programs on the machine use). A `-listen` or `-direct-listen` port inside the range must be listed here, or the relay refuses to start |
 | `-tls-cert` / `-tls-key` | (unset) | serve `wss://` directly instead of behind a reverse proxy |
 | `-token-secret` | (unset) | shared-prefix gate — see "Token gate" above |
+| `-allow-anonymous` | off | allow hosting with no token secret (env `RELAY_ALLOW_ANONYMOUS=true`). Without a secret or this flag the relay will not start |
 | `-max-tunnels-per-ip` / `-max-tunnels-per-ip6` | 25 / 5 | max simultaneous active tunnels from one IPv4 address / one IPv6 /64. IPv4 is higher because thousands of people can share one address (carrier-grade NAT on mobile networks); an IPv6 /64 is one household |
 | `-max-players-per-ip` / `-max-players-per-ip6` | 32 / 16 | max simultaneous player connections from one IPv4 address / one IPv6 /64, per tunnel |
 | `-reg-limit-ip` / `-reg-limit-ip6` | 30 / 10 | registration attempts per minute from one IPv4 address / one IPv6 /64 |
@@ -351,3 +372,9 @@ doesn't send `"bin":1` is served exactly as before.
 ## Deploy
 
 See [DEPLOY.md](DEPLOY.md). Tests: `go test ./...` and `go test -race ./...`.
+
+---
+
+<div align="center">
+<sub>Not affiliated with Mojang or Microsoft. Minecraft is a trademark of Mojang AB.<br />Made by <a href="https://github.com/trazhub">trazhub</a> · <a href="https://voxelport.in">voxelport.in</a></sub>
+</div>
