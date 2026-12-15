@@ -25,6 +25,7 @@ import (
 // specific limit should copy this and tighten just that field.
 func testConfig() relayConfig {
 	return relayConfig{
+		AllowAnonymous:        true,
 		MinPort:               26000,
 		MaxPort:               26050,
 		MaxTunnelsPerIP:       1000,
@@ -410,8 +411,12 @@ func TestOversizedFrameRejected(t *testing.T) {
 	ws := dialWS(t, srv)
 	defer ws.Close()
 
+	writeMsg(t, ws, Msg{Type: "register", Token: "vp_oversize_123456"})
+	if m := readMsg(t, ws); m.Type != "port" {
+		t.Fatal(m)
+	}
 	huge := strings.Repeat("a", maxWSMessageBytes+1)
-	oversized := `{"type":"register","token":"vp_` + huge + `"}`
+	oversized := `{"type":"data","data":"` + huge + `"}`
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(oversized)); err != nil {
 		t.Fatalf("write oversized: %v", err)
 	}

@@ -80,6 +80,8 @@ type Msg struct {
 var tokenPattern = regexp.MustCompile(`^vp_[A-Za-z0-9_-]{10,}$`)
 
 const (
+	maxRegisterBytes = 64 * 1024
+
 	// maxWSMessageBytes bounds a single control-channel WebSocket frame. The
 	// mod caps its own outgoing base64 payload at ~2MB; this leaves headroom
 	// for that plus JSON overhead while still bounding a malicious/compromised
@@ -388,11 +390,13 @@ type relay struct {
 	// tokenSecret gates registration with a shared prefix. See "Improve
 	// token-gate comparison" in README.md for exactly what this does and
 	// does not provide — it is NOT a substitute for real per-user auth.
-	tokenSecret string
+	tokenSecret    string
+	allowAnonymous bool
 
 	trustedProxies []*net.IPNet
 
-	regLimiter *regLimiter
+	regLimiter  *regLimiter
+	rejectSlots chan struct{}
 
 	// names holds permanent custom addresses (nil = feature disabled);
 	// publicHost is the hostname players use with a port (play.voxelport.in);
@@ -588,6 +592,7 @@ type relayConfig struct {
 	MinPort               int
 	MaxPort               int
 	TokenSecret           string
+	AllowAnonymous        bool
 	MaxTunnelsPerIP       int // per IPv4 address
 	MaxPlayersPerIPTunnel int // per IPv4 address, per tunnel
 	TrustedProxies        []*net.IPNet
@@ -645,6 +650,7 @@ func newRelay(cfg relayConfig) *relay {
 		maxPort:                cfg.MaxPort,
 		reserved:               map[int]bool{},
 		tokenSecret:            cfg.TokenSecret,
+		allowAnonymous:         cfg.AllowAnonymous,
 		maxTunnelsPerIP:        orDefault(cfg.MaxTunnelsPerIP, defaultMaxTunnelsPerIP),
 		maxTunnelsPerIP6:       orDefault(cfg.MaxTunnelsPerIP6, defaultMaxTunnelsPerIP6),
 		maxPlayersPerIPTunnel:  orDefault(cfg.MaxPlayersPerIPTunnel, defaultMaxPlayersPerIPTunnel),
@@ -652,6 +658,7 @@ func newRelay(cfg relayConfig) *relay {
 		trustedProxies:         cfg.TrustedProxies,
 		initialPlayerTimeout:   initialTimeout,
 		idlePlayerTimeout:      idleTimeout,
+		rejectSlots:            make(chan struct{}, 32),
 		regLimiter:             newRegLimiter(orDefault(cfg.RegLimitIP, regLimitMax), orDefault(cfg.RegLimitIP6, regLimitMax6)),
 		names:                  cfg.Names,
 		publicHost:             cfg.PublicHost,
@@ -1011,12 +1018,33 @@ func (r *relay) clientIP(req *http.Request) string {
 // handleWS accepts a host client, authenticates its register frame, assigns a
 // public port, and pumps the tunnel until the socket closes.
 func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
+	ip := r.clientIP(req)
+	const rateMessage = "Too many connection attempts from your network in the last minute — wait a minute and try again. If you're on mobile data, try Wi-Fi."
+	allowed := r.regLimiter.allow(ip)
+	if !allowed {
+		// Bound compatibility upgrades for clients that require a WS error frame.
+		select {
+		case r.rejectSlots <- struct{}{}:
+			defer func() { <-r.rejectSlots }()
+		case <-req.Context().Done():
+			return
+		}
+	}
 	ws, err := upgrader.Upgrade(w, req, nil)
 	if err != nil {
 		log.Printf("[ws] upgrade: %v", err)
 		return
 	}
-	ws.SetReadLimit(maxWSMessageBytes)
+	ws.SetReadLimit(maxRegisterBytes)
+	if !allowed {
+		// Existing hosts require a WebSocket error. Never parse a denied registration.
+		sendErr(ws, rateMessage)
+		// Briefly drain a pending frame to avoid resetting the connection on close.
+		ws.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		_, _, _ = ws.ReadMessage()
+		ws.Close()
+		return
+	}
 
 	// The first frame must be a valid register. Read it before any rejection
 	// path below closes the socket — closing while the client's frame is
@@ -1045,19 +1073,14 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 	if req.TLS != nil {
 		route = "direct"
 	}
-	ip := r.clientIP(req)
-	if !r.regLimiter.allow(ip) {
-		sendErr(ws, "Too many connection attempts from your network in the last minute — wait a minute and try again. If you're on mobile data, try Wi-Fi.")
-		ws.Close()
-		return
-	}
+
 	// Shared-secret gate: on a public/home relay this stops strangers who find
 	// the URL from opening tunnels through the operator's connection. Uses a
 	// constant-time comparison so response timing can't be used to recover
 	// the secret one byte at a time.
-	if r.tokenSecret != "" {
+	if r.tokenSecret != "" || !r.allowAnonymous {
 		want := "vp_" + r.tokenSecret
-		ok := len(reg.Token) >= len(want) &&
+		ok := r.tokenSecret != "" && len(reg.Token) >= len(want) &&
 			subtle.ConstantTimeCompare([]byte(reg.Token[:len(want)]), []byte(want)) == 1
 		if !ok {
 			sendErr(ws, "unauthorized token")
@@ -1066,6 +1089,7 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	ws.SetReadLimit(maxWSMessageBytes)
 	sum := sha256.Sum256([]byte(reg.Token))
 	clientID := hex.EncodeToString(sum[:])
 	if r.banned.banned(clientID) {
@@ -1402,11 +1426,33 @@ func (r *relay) acceptPlayers(c *client) {
 
 // Both public TCP endpoints use the same admission, deadlines and bounded queues.
 func (r *relay) acceptTCP(c *client, ln net.Listener, bedrock bool) {
+	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if c.isClosed() {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
+				if delay == 0 {
+					delay = 5 * time.Millisecond
+				} else {
+					delay = min(2*delay, time.Second)
+				}
+				select {
+				case <-c.closed:
+					return
+				case <-time.After(delay):
+					continue
+				}
+			}
+			log.Printf("[tcp] accept %v: %v", ln.Addr(), err)
+			c.endWith("accept-failed")
+			c.close(r)
 			return
 		}
+		delay = 0
 		go r.handleTCP(c, conn, bedrock)
 	}
 }
@@ -1626,12 +1672,6 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 // cleanup, whichever happens first.
 func (c *client) close(r *relay) {
 	c.closeOnce.Do(func() {
-		if c.ln != nil {
-			c.ln.Close()
-		}
-		if c.bedrockLn != nil {
-			c.bedrockLn.Close()
-		}
 		c.mu.Lock()
 		if c.closed != nil {
 			close(c.closed)
@@ -1640,6 +1680,12 @@ func (c *client) close(r *relay) {
 		c.players = make(map[string]*playerConn)
 		c.ipCounts = make(map[string]int)
 		c.mu.Unlock()
+		if c.ln != nil {
+			c.ln.Close()
+		}
+		if c.bedrockLn != nil {
+			c.bedrockLn.Close()
+		}
 		for _, pc := range players {
 			pc.close()
 		}

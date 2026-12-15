@@ -39,7 +39,9 @@ func main() {
 	nameClaimsPerIP6Day := flag.Int("name-claims-per-ip6-day", defaultNameClaimsPerIPDay6, "new custom addresses one IPv6 /64 may claim per 24 hours")
 	cert := flag.String("tls-cert", os.Getenv("RELAY_CERT"), "TLS certificate file (PEM) — enables wss://")
 	key := flag.String("tls-key", os.Getenv("RELAY_KEY"), "TLS key file (PEM)")
-	secret := flag.String("token-secret", os.Getenv("RELAY_TOKEN_SECRET"), "if set, only accept host tokens shaped vp_<secret>… (gates a public relay)")
+	secret := flag.String("token-secret", os.Getenv("RELAY_TOKEN_SECRET"), "only accept host tokens shaped vp_<secret>… (gates a public relay)")
+	anonymousDefault, _ := strconv.ParseBool(os.Getenv("RELAY_ALLOW_ANONYMOUS"))
+	allowAnonymous := flag.Bool("allow-anonymous", anonymousDefault, "allow hosting without a token secret (RELAY_ALLOW_ANONYMOUS)")
 	maxTunnelsPerIP := flag.Int("max-tunnels-per-ip", defaultMaxTunnelsPerIP, "maximum simultaneous active tunnels from one IPv4 address (many people can share one: mobile networks)")
 	maxTunnelsPerIP6 := flag.Int("max-tunnels-per-ip6", defaultMaxTunnelsPerIP6, "maximum simultaneous active tunnels from one IPv6 /64")
 	maxPlayersPerIP := flag.Int("max-players-per-ip", defaultMaxPlayersPerIPTunnel, "maximum simultaneous player connections from one IPv4 address, per tunnel")
@@ -55,6 +57,9 @@ func main() {
 	dnsZone := flag.String("dns-zone", "voxelport.in", "Cloudflare zone custom addresses are created in (token from $CF_DNS_API_TOKEN)")
 	adminAddr := flag.String("admin-addr", "", "loopback address for the operator API used by voxelport-admin (e.g. 127.0.0.1:2528; token from $VOXELPORT_ADMIN_TOKEN)")
 	flag.Parse()
+	if *secret == "" && !*allowAnonymous {
+		log.Fatal("set RELAY_TOKEN_SECRET or -token-secret, or explicitly enable -allow-anonymous")
+	}
 
 	if err := validateConfig(*minPort, *maxPort, *maxTunnelsPerIP, *maxPlayersPerIP); err != nil {
 		log.Fatalf("invalid configuration: %v", err)
@@ -115,6 +120,7 @@ func main() {
 		MinPort:               *minPort,
 		MaxPort:               *maxPort,
 		TokenSecret:           *secret,
+		AllowAnonymous:        *allowAnonymous,
 		MaxTunnelsPerIP:       *maxTunnelsPerIP,
 		MaxPlayersPerIPTunnel: *maxPlayersPerIP,
 

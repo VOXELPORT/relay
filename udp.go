@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"strings"
 	"sync"
 	"time"
 )
@@ -33,16 +32,6 @@ const (
 	udpPreTrustRatio     = 4
 	udpPreTrustAllowance = 600
 )
-
-// isMessageTooLarge reports whether err is a platform's "the datagram was bigger than the
-// buffer" read error. Only Windows raises this as an error (WSAEMSGSIZE); Linux and other
-// platforms silently truncate an over-size datagram to the buffer length instead, so on those
-// platforms this never matches and the oversize check after ReadFromUDP (n > maxUDPDatagram)
-// is what actually catches it. Matched by substring rather than a platform-specific syscall
-// errno so this file stays buildable without a per-OS variant.
-func isMessageTooLarge(err error) bool {
-	return strings.Contains(err.Error(), "message") && strings.Contains(err.Error(), "larger")
-}
 
 type udpSession struct {
 	id       string
@@ -159,6 +148,9 @@ func (c *client) readUDPChannel(u *udpState) {
 				continue
 			}
 			log.Printf("[udp] port %d read: %v", u.conn.LocalAddr().(*net.UDPAddr).Port, err)
+			// Ports are advertised at registration and cannot be withdrawn individually.
+			c.endWith("udp-read-failed")
+			c.close(c.rel)
 			return
 		}
 		if n > maxUDPDatagram {

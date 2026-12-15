@@ -36,23 +36,25 @@ func bedrockConfig(t *testing.T, path string) relayConfig {
 		if err != nil {
 			t.Fatal(err)
 		}
-		min := first.Addr().(*net.TCPAddr).Port
+		// Leave room for the next loopback httptest listener. On Windows it can
+		// shadow a wildcard Bedrock listener on the same numbered port.
+		min := first.Addr().(*net.TCPAddr).Port + 64
 		if min+20 > 65535 {
 			first.Close()
 			continue
 		}
-		tcp := []net.Listener{first}
+		first.Close()
+		var tcp []net.Listener
 		var udp []*net.UDPConn
 		available := true
 		for port := min; port <= min+20; port++ {
-			if port != min {
-				ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-				if err != nil {
-					available = false
-					break
-				}
-				tcp = append(tcp, ln)
+
+			ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+			if err != nil {
+				available = false
+				break
 			}
+			tcp = append(tcp, ln)
 			u, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
 			if err != nil {
 				available = false
