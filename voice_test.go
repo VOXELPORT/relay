@@ -116,11 +116,11 @@ func TestVoiceOversizedInboundDatagramsDropWithoutKillingListener(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	if _, err := u.Write([]byte("still alive")); err != nil {
+	if _, err := u.Write(svcPacket("still alive")); err != nil {
 		t.Fatal(err)
 	}
 	_, got := bedrockPayload(t, ws, true, frameVoiceUDP, "voice_udp")
-	if string(got) != "still alive" {
+	if string(got) != string(svcPacket("still alive")) {
 		t.Fatalf("oversize voice datagram was forwarded as %d truncated bytes", len(got))
 	}
 }

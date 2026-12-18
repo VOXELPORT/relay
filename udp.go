@@ -42,6 +42,7 @@ type udpSession struct {
 	inPkts   int
 	inBytes  int64
 	outBytes int64
+	anyGame  bool // opened on a Supporter's tunnel: any game's datagrams, not only RakNet (gate.go)
 }
 
 type udpState struct {
@@ -168,6 +169,30 @@ func (c *client) readUDPChannel(u *udpState) {
 
 		u.mu.Lock()
 		s := u.byAddr[addr.String()]
+		// Games only (gate.go): voice must carry a Simple Voice Chat or Plasmo Voice header. Otherwise a free tunnel's
+		// traffic must be RakNet, and only RakNet's offline handshake may open a session; a Supporter's (other games
+		// allowed) must not look like a known non-game service. The rank is read once, when a session opens.
+		allowed, anyGame := false, false
+		if !u.voice {
+			if s != nil {
+				anyGame = s.anyGame
+			} else {
+				anyGame = c.rel.hasSupporter(c.id, "")
+			}
+		}
+		switch {
+		case u.voice:
+			allowed = voiceAllowed(buf[:n])
+		case anyGame:
+			allowed = !nonGameUDP(buf[:n])
+		default:
+			allowed = raknetAllowed(buf[:n], s != nil)
+		}
+		if !allowed {
+			u.mu.Unlock()
+			c.droppedDatagrams.Add(1)
+			continue
+		}
 		isNew := false
 		if s == nil {
 			if len(u.byID) >= maxUDPSessionsPerTunnel || u.perIP[limitKey(host)] >= maxUDPSessionsPerIP {
@@ -180,7 +205,7 @@ func (c *client) readUDPChannel(u *udpState) {
 				continue
 			}
 			raw, _ := rawID(id)
-			s = &udpSession{id: id, raw: raw, addr: addr, host: host}
+			s = &udpSession{id: id, raw: raw, addr: addr, host: host, anyGame: anyGame}
 			u.byAddr[addr.String()] = s
 			u.byID[id] = s
 			u.perIP[limitKey(host)]++

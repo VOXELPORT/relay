@@ -64,6 +64,7 @@ const (
 	intentLegacyPing                   // a pre-1.7 client's server-list ping (first byte 0xFE)
 	intentStatus                       // Handshake with next_state 1: a server-list refresh
 	intentLogin                        // Handshake with next_state 2: a real join attempt
+	intentTransfer                     // Handshake with next_state 3: a 1.20.5+ transfer join (only the traffic gate uses it)
 )
 
 func (i joinIntent) String() string {
@@ -74,6 +75,8 @@ func (i joinIntent) String() string {
 		return "status"
 	case intentLogin:
 		return "login"
+	case intentTransfer:
+		return "transfer"
 	}
 	return "unknown"
 }
@@ -84,7 +87,16 @@ func (i joinIntent) String() string {
 // A first byte of 0xFE is a legacy ping. (A modern Handshake whose VarInt length happened to begin
 // 0xFE would be misread the same way; the vanilla server makes the identical first-byte decision.)
 func readJoinIntent(r io.Reader) joinIntent {
-	br := bufio.NewReader(io.LimitReader(r, maxAsleepHandshakeLen+5)) // +5: the length VarInt itself
+	if intent := classifyHandshake(r, maxAsleepHandshakeLen); intent != intentTransfer {
+		return intent
+	}
+	return intentUnknown // a sleeping server has no reply for a transfer
+}
+
+// classifyHandshake is readJoinIntent with a chosen Handshake size cap, and it also recognizes next_state 3
+// (transfer). It never reads more than maxLen+5 bytes from r.
+func classifyHandshake(r io.Reader, maxLen int32) joinIntent {
+	br := bufio.NewReader(io.LimitReader(r, int64(maxLen)+5)) // +5: the length VarInt itself
 	first, err := br.Peek(1)
 	if err != nil {
 		return intentUnknown
@@ -94,7 +106,7 @@ func readJoinIntent(r io.Reader) joinIntent {
 	}
 
 	size, err := readVarInt(br)
-	if err != nil || size <= 0 || size > maxAsleepHandshakeLen {
+	if err != nil || size <= 0 || size > maxLen {
 		return intentUnknown
 	}
 	packet := make([]byte, size)
@@ -127,6 +139,8 @@ func readJoinIntent(r io.Reader) joinIntent {
 		return intentStatus
 	case 2:
 		return intentLogin
+	case 3:
+		return intentTransfer
 	}
 	return intentUnknown
 }

@@ -197,7 +197,8 @@ func TestBedrockSeparateTCPAndUDPEcho(t *testing.T) {
 				}
 				defer p.Close()
 				// Write first: a Java player is announced only once it speaks (Bedrock signaling at once); connect still comes first.
-				payload := bytes.Repeat([]byte("signaling echo"), 3000)
+				// A Java player must open with a Minecraft Handshake (gate.go); the signaling endpoint is not checked.
+				payload := append(mcHandshake(2), bytes.Repeat([]byte("signaling echo"), 3000)...)
 				if _, err := p.Write(payload); err != nil {
 					t.Fatal(err)
 				}
@@ -238,6 +239,11 @@ func TestBedrockSeparateTCPAndUDPEcho(t *testing.T) {
 				}
 				defer p.Close()
 				payload := bytes.Repeat([]byte{0x42}, maxUDPDatagram)
+				if voice {
+					payload[0] = 0xFF // a Simple Voice Chat header (gate.go)
+				} else {
+					copy(payload, rakPing("")) // a RakNet Unconnected Ping (gate.go)
+				}
 				if _, err := p.Write(payload); err != nil {
 					t.Fatal(err)
 				}
@@ -321,10 +327,11 @@ func TestBedrockPermanentReconnectRestartAndLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer u.Close()
-	u.Write([]byte("legacy"))
+	legacyPing := rakPing("legacy")
+	u.Write(legacyPing)
 	udp := expectJSON(t, legacy, "udp")
 	writeMsg(t, legacy, Msg{Type: "udp", Conn: udp.Conn, Data: udp.Data})
-	if string(readPlayer(t, u, 6)) != "legacy" {
+	if !bytes.Equal(readPlayer(t, u, len(legacyPing)), legacyPing) {
 		t.Fatal("legacy UDP no longer shares Java port")
 	}
 	// The second TCP endpoint must be closed without Bedrock capability.
@@ -529,7 +536,7 @@ func TestBedrockConcurrentEndpointsNeverCrossRoute(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer udp.Close()
-			udp.Write([]byte("datagram"))
+			udp.Write(rakPing("datagram"))
 			udpID, _ := bedrockPayload(t, ws, binary, frameUDP, "udp")
 			// Session IDs only belong to their own transport, including on one port.
 			echoBedrockPayload(t, ws, binary, frameTCP, "data", udpID, []byte("wrong TCP"))
@@ -581,11 +588,11 @@ func TestBedrockOversizedInboundDatagramsDropWithoutKillingListener(t *testing.T
 			t.Fatal(err)
 		}
 	}
-	if _, err := u.Write([]byte("still alive")); err != nil {
+	if _, err := u.Write(rakPing("still alive")); err != nil {
 		t.Fatal(err)
 	}
 	_, got := bedrockPayload(t, ws, true, frameUDP, "udp")
-	if string(got) != "still alive" {
+	if string(got) != string(rakPing("still alive")) {
 		t.Fatalf("oversize datagram was forwarded as %d truncated bytes", len(got))
 	}
 }

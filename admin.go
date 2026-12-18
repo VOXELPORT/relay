@@ -142,6 +142,8 @@ type adminTunnel struct {
 	BytesOut    int64     `json:"bytes_out"`
 	Conns       int64     `json:"conns"`
 	Peak        int       `json:"peak_players"`
+	Refused     int64     `json:"refused_conns"`     // Java connections closed for not speaking Minecraft
+	Dropped     int64     `json:"dropped_datagrams"` // UDP datagrams dropped for not being RakNet/voice
 	Listing     *Listing  `json:"listing,omitempty"`
 	Hidden      bool      `json:"hidden"`
 	Supporter   bool      `json:"supporter"`
@@ -178,6 +180,7 @@ func (r *relay) adminState() map[string]any {
 		t := adminTunnel{
 			ID: c.id[:12], Port: c.publicPort, SourceIP: c.sourceIP, Since: c.startedAt,
 			BytesIn: c.bytesIn.Load(), BytesOut: c.bytesOut.Load(), Conns: c.totalConns.Load(),
+			Refused: c.refusedConns.Load(), Dropped: c.droppedDatagrams.Load(),
 			UDP: c.udp != nil, Players: []string{},
 		}
 		if st := c.directState(); st != nil {

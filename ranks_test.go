@@ -150,7 +150,11 @@ func TestVoiceAndBedrockHaveSeparateUDPChannels(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer player.Close()
-				player.Write([]byte("hello"))
+				if voice {
+					player.Write(svcPacket("hello"))
+				} else {
+					player.Write(rakPing("hello"))
+				}
 				var conn string
 				if binary {
 					ws.SetReadDeadline(time.Now().Add(3 * time.Second))

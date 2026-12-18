@@ -71,9 +71,10 @@ func readMsg(t *testing.T, ws *websocket.Conn) Msg {
 	return m
 }
 
-// testPreamble is the first byte every test player sends. The relay announces a Java player to the host ("connect") only
-// once it speaks, as a real client's handshake does, so a test player has to send something before connect arrives.
-var testPreamble = []byte{0x00}
+// testPreamble is what every test player sends first: a real Minecraft Handshake (login). The relay announces a Java
+// player to the host ("connect") only once it speaks, and only lets through connections that open with Minecraft
+// (gate.go), so a test player has to send this before connect arrives.
+var testPreamble = mcHandshake(2)
 
 // dialPlayer connects a test player to a public port and sends testPreamble. Pair it with expectConnect.
 func dialPlayer(t *testing.T, port int) net.Conn {
@@ -166,9 +167,10 @@ func TestAssignsPortAndBridgesPlayer(t *testing.T) {
 	}
 	defer player.Close()
 
-	// The relay announces a player only once it speaks (TestSilentProbeIsNotCountedAsConnection covers a player that never does).
-	// Player -> host: the first bytes bring the connect, then arrive as a data frame.
-	if _, err := player.Write([]byte("hello-server")); err != nil {
+	// The relay announces a player only once it speaks (TestSilentProbeIsNotCountedAsConnection covers a player that never does),
+	// and only when it opens with Minecraft (gate_test.go covers one that doesn't).
+	// Player -> host: the Handshake brings the connect and arrives as a data frame, then later bytes follow as they are.
+	if _, err := player.Write(testPreamble); err != nil {
 		t.Fatalf("player write: %v", err)
 	}
 	connMsg := readMsg(t, ws)
@@ -178,6 +180,10 @@ func TestAssignsPortAndBridgesPlayer(t *testing.T) {
 	connID := connMsg.Conn
 	if len(connID) != 32 {
 		t.Fatalf("expected a 128-bit (32 hex char) connection id, got %d chars: %q", len(connID), connID)
+	}
+	expectPreamble(t, ws, connID)
+	if _, err := player.Write([]byte("hello-server")); err != nil {
+		t.Fatalf("player write: %v", err)
 	}
 	dataMsg := readMsg(t, ws)
 	if dataMsg.Type != "data" || dataMsg.Conn != connID {
@@ -221,7 +227,7 @@ func TestMeteringCountsUsage(t *testing.T) {
 	defer player.Close()
 
 	payload := "twelve bytes"
-	player.Write([]byte(payload))
+	player.Write(append(append([]byte{}, testPreamble...), payload...)) // a Minecraft opening, then more
 	_ = readMsg(t, ws) // connect (sent on the first byte)
 	_ = readMsg(t, ws) // data (ensures relay processed the bytes)
 

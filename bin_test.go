@@ -342,9 +342,9 @@ func TestB4_UDPRoundTripInBinaryMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	client.Write([]byte("ping from bedrock"))
+	client.Write(rakPing("ping from bedrock"))
 	mt, data := readRaw(t, ws)
-	if mt != websocket.BinaryMessage || len(data) < frameHeaderLen || data[0] != frameUDP || string(data[frameHeaderLen:]) != "ping from bedrock" {
+	if mt != websocket.BinaryMessage || len(data) < frameHeaderLen || data[0] != frameUDP || string(data[frameHeaderLen:]) != string(rakPing("ping from bedrock")) {
 		t.Fatalf("a v2 host gets the datagram as a binary UDP frame, got %q", data)
 	}
 	id := hex.EncodeToString(data[1:17])
@@ -358,9 +358,9 @@ func TestB4_UDPRoundTripInBinaryMode(t *testing.T) {
 		t.Fatalf("the player gets the reply: %q, %v", buf[:n], err)
 	}
 	// A second datagram is a binary frame on the same session id.
-	client.Write([]byte("again"))
+	client.Write(rakFrame("again"))
 	mt, data = readRaw(t, ws)
-	if mt != websocket.BinaryMessage || hex.EncodeToString(data[1:17]) != id || string(data[frameHeaderLen:]) != "again" {
+	if mt != websocket.BinaryMessage || hex.EncodeToString(data[1:17]) != id || string(data[frameHeaderLen:]) != string(rakFrame("again")) {
 		t.Fatalf("same session, binary frame: %q", data)
 	}
 	// An over-size datagram from the host is dropped.

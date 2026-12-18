@@ -346,7 +346,7 @@ func TestUDPBridgeRoundTrip(t *testing.T) {
 	}
 	defer player.Close()
 
-	ping := []byte("unconnected-ping")
+	ping := rakPing("unconnected-ping")
 	player.Write(ping)
 	m := readUntil(t, host, "udp")
 	got, _ := base64.StdEncoding.DecodeString(m.Data)
@@ -373,7 +373,7 @@ func TestUDPBridgeRoundTrip(t *testing.T) {
 
 	// Once the client has proven itself, larger replies flow.
 	for i := 0; i < udpTrustPackets; i++ {
-		player.Write([]byte("hello"))
+		player.Write(rakFrame("hello"))
 		readUntil(t, host, "udp")
 	}
 	writeMsg(t, host, Msg{Type: "udp", Conn: m.Conn, Data: base64.StdEncoding.EncodeToString(huge)})

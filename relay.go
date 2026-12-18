@@ -320,6 +320,10 @@ type client struct {
 	bytesIn     atomic.Int64 // player -> host (uploaded through the relay)
 	bytesOut    atomic.Int64 // host -> player (downloaded through the relay)
 	totalConns  atomic.Int64 // lifetime player connections accepted
+	// refusedConns counts Java connections closed because they did not open with Minecraft (gate.go).
+	refusedConns atomic.Int64
+	// droppedDatagrams counts Bedrock/voice datagrams dropped because they were not RakNet/voice traffic.
+	droppedDatagrams atomic.Int64
 	peakPlayers int          // max concurrent players (guarded by mu)
 }
 
@@ -1630,9 +1634,32 @@ func (r *relay) handleTCP(c *client, conn net.Conn, bedrock bool) {
 	// traffic) never times out but a connection that's gone silent at the
 	// TCP level eventually is reaped.
 	deadline := c.rel.initialPlayerTimeout
-	for {
-		conn.SetReadDeadline(time.Now().Add(deadline))
-		n, err := conn.Read(buf[frameHeaderLen:])
+	// Games only (gate.go): on a free tunnel a Java connection must open with a Minecraft Handshake or legacy ping;
+	// on a Supporter's tunnel (other games allowed) it must not open like a known non-game service. Either check runs
+	// within the same initial window, and a refused connection is closed without the host ever being told. The bytes
+	// the check consumed are forwarded first, unchanged. Bedrock signaling is not a Java client and is left as it was.
+	var opening []byte
+	admitted := true
+	if !bedrock {
+		if c.rel.hasSupporter(c.id, "") {
+			opening, admitted = readGameOpening(conn, deadline)
+		} else {
+			opening, admitted = readMinecraftOpening(conn, deadline)
+		}
+		if !admitted {
+			c.refusedConns.Add(1)
+		}
+	}
+	for admitted {
+		var n int
+		var err error
+		if len(opening) > 0 {
+			n = copy(buf[frameHeaderLen:], opening) // at most maxGateHandshakeLen+5 (or 4096) bytes: always fits
+			opening = opening[n:]
+		} else {
+			conn.SetReadDeadline(time.Now().Add(deadline))
+			n, err = conn.Read(buf[frameHeaderLen:])
+		}
 		if n > 0 {
 			if !announced {
 				announced = true
