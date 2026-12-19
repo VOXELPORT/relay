@@ -33,6 +33,19 @@ sudo systemctl reload caddy
 
 (Alternatively skip Caddy and run the relay with `-tls-cert`/`-tls-key` on `:443`.)
 
+### Behind Cloudflare
+
+Proxy only `relay.voxelport.in` (orange cloud) and use **Full (strict)** with a
+valid origin certificate. Keep `play.voxelport.in` DNS-only (grey cloud) so
+game TCP and UDP traffic reaches the VPS directly.
+
+Enable both the global block and `header_up` in the Caddyfile. Replace the
+placeholder with [Cloudflare's IPv4 and IPv6 ranges](https://www.cloudflare.com/ips/).
+Restrict origin TCP 443 to those same ranges **in place of the public 443 rule
+below**. Keep both lists current. Caddy must pass a single verified visitor IP
+to the loopback relay. Otherwise users can share an edge IP's quota or spoof
+the first forwarded address to bypass tunnel, registration and name claim limits.
+
 ## 4. Firewall  (VPS)
 
 ```bash

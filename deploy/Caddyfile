@@ -8,8 +8,22 @@
 # players connect to those ports directly, so open them in the VPS firewall.
 # play.voxelport.in should resolve to the same IP (players join play.voxelport.in:<port>).
 
+# Cloudflare only: enable this global block AND the header_up line below.
+# Replace the placeholder with all space-separated IPv4 and IPv6 CIDRs from
+# https://www.cloudflare.com/ips/ so only Cloudflare can supply visitor IPs.
+# Otherwise per-IP limits group unrelated hosts behind the same edge IP.
+# {
+# 	servers {
+# 		trusted_proxies static <CLOUDFLARE_CIDRS>
+# 		trusted_proxies_strict
+# 		client_ip_headers CF-Connecting-IP X-Forwarded-For
+# 	}
+# }
+
 relay.voxelport.in {
 	reverse_proxy 127.0.0.1:2526 {
+		# The relay reads the first entry. Replace any visitor-supplied chain.
+		# header_up X-Forwarded-For {client_ip}
 		transport http {
 			read_timeout  0
 			write_timeout 0

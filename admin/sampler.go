@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -265,12 +264,7 @@ func (s *sampler) tick() {
 	s.prevRelay = [2]float64{rIn, rOut}
 	s.prevAt = now
 
-	var disk syscall.Statfs_t
-	diskTotal, diskFree := uint64(0), uint64(0)
-	if syscall.Statfs("/", &disk) == nil {
-		diskTotal = disk.Blocks * uint64(disk.Bsize)
-		diskFree = disk.Bavail * uint64(disk.Bsize)
-	}
+	diskTotal, diskFree := diskUsage()
 	load := readLoad()
 	temp := readTemp()
 	pt.TempC, pt.DiskUsed = temp, float64(diskTotal-diskFree)
